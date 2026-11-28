@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$BuildStorePackage,
-    [string]$Prerelease
+    [string]$Prerelease,
+    [switch]$ValidateInstallerBranding
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,6 +10,10 @@ Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $root 'HyperXBatteryMonitor.csproj'
 $installer = Join-Path $root 'Installer\HyperXBatteryTray.iss'
+
+if ($ValidateInstallerBranding -and $BuildStorePackage) {
+    throw 'Installer branding validation cannot be combined with Store package creation.'
+}
 
 [xml]$projectXml = Get-Content -LiteralPath $project -Raw
 $versionNodes = @(
@@ -86,6 +91,28 @@ $release = Join-Path $root 'Releases'
 
 New-Item -ItemType Directory -Force -Path $release | Out-Null
 
+$installerOutputDirectory = $release
+if ($ValidateInstallerBranding) {
+    # Isolate visual test builds from published-version installers in Releases.
+    $validationId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $installerOutputDirectory = Join-Path $release (Join-Path 'BrandingValidation' $validationId)
+    $requiredBrandingAssets = @(
+        'Assets\Branding\hxbm-logo.ico',
+        'Assets\Branding\setup-wizard-sidebar.png',
+        'Assets\Branding\setup-wizard-header.png'
+    )
+    foreach ($relativePath in $requiredBrandingAssets) {
+        $asset = Join-Path $root $relativePath
+        if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+            throw "Branding asset is missing: $asset"
+        }
+        if ((Get-Item -LiteralPath $asset).Length -eq 0) {
+            throw "Branding asset is empty: $asset"
+        }
+    }
+    New-Item -ItemType Directory -Force -Path $installerOutputDirectory | Out-Null
+}
+
 Write-Host "Publishing Hyper Battery Monitor $releaseVersion..." -ForegroundColor Cyan
 $versionProperties = @(
     "-p:Version=$baseVersion",
@@ -123,12 +150,22 @@ if ($isccCandidates.Count -eq 0) {
 }
 
 Write-Host 'Building installer...' -ForegroundColor Cyan
-& $isccCandidates[0] "/DMyAppVersion=$releaseVersion" "/DMyAppNumericVersion=$numericVersion" "/DMyPublishDir=$publish" $installer
+$isccArgs = @(
+    "/DMyAppVersion=$releaseVersion",
+    "/DMyAppNumericVersion=$numericVersion",
+    "/DMyPublishDir=$publish"
+)
+if ($ValidateInstallerBranding) {
+    # /O overrides only OutputDir in Inno Setup 6/7; normal builds are unchanged.
+    $isccArgs += "/O$installerOutputDirectory"
+}
+$isccArgs += $installer
+& $isccCandidates[0] @isccArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Installer build failed with exit code $LASTEXITCODE."
 }
 
-$installerOutput = Join-Path $release "HyperBatteryMonitor-Setup-v$releaseVersion.exe"
+$installerOutput = Join-Path $installerOutputDirectory "HyperBatteryMonitor-Setup-v$releaseVersion.exe"
 if (-not (Test-Path -LiteralPath $installerOutput) -or (Get-Item -LiteralPath $installerOutput).Length -eq 0) {
     throw "Expected installer was not generated: $installerOutput"
 }
@@ -213,4 +250,11 @@ if ($BuildStorePackage) {
 
 Write-Host ''
 Write-Host "Published application: $publish"
-Write-Host "Release artifacts are in: $release" -ForegroundColor Green
+if ($ValidateInstallerBranding) {
+    $installerSha256 = (Get-FileHash -LiteralPath $installerOutput -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "Branding validation installer: $installerOutput" -ForegroundColor Green
+    Write-Host "Installer SHA-256: $installerSha256"
+    Write-Host "Visual inspection on Windows is required; installer was not executed."
+} else {
+    Write-Host "Release artifacts are in: $release" -ForegroundColor Green
+}

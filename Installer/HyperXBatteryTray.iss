@@ -38,6 +38,7 @@ VersionInfoProductTextVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 UsePreviousAppDir=no
+DirExistsWarning=no
 DefaultGroupName={#MyAppName}
 UsePreviousGroup=no
 OutputDir=..\Releases
@@ -45,9 +46,14 @@ OutputBaseFilename=HyperBatteryMonitor-Setup-v{#MyAppVersion}
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\Assets\Branding\hxbm-logo.ico
+WizardImageFile=..\Assets\Branding\setup-wizard-sidebar.png
+WizardSmallImageFile=..\Assets\Branding\setup-wizard-header.png
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
-PrivilegesRequired=admin
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+UsePreviousPrivileges=yes
 CloseApplications=yes
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
@@ -78,6 +84,7 @@ Name: "{#CleanInstallTaskName}"; Description: "{#CleanInstallTaskDescription}"; 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "https://buymeacoffee.com/davesantana"; Description: "Support the developer (Buy Me a Coffee)"; Flags: postinstall shellexec skipifsilent unchecked
 
 [Code]
 const
@@ -88,23 +95,54 @@ var
   PreviousInstallDetected: Boolean;
 
 function TryReadPreviousInstallDir(var InstallDir: String): Boolean;
+var
+  MachineInstallDir: String;
+  UserInstallDir: String;
+  MachineFound: Boolean;
+  UserFound: Boolean;
 begin
   InstallDir := '';
-  Result := False;
+  MachineInstallDir := '';
+  UserInstallDir := '';
+  MachineFound := False;
 
   if IsWin64 then
-    Result := RegQueryStringValue(
+    MachineFound := RegQueryStringValue(
       HKLM64,
       PreviousUninstallSubkey,
       'InstallLocation',
-      InstallDir);
+      MachineInstallDir);
 
-  if not Result then
-    Result := RegQueryStringValue(
+  if not MachineFound then
+    MachineFound := RegQueryStringValue(
       HKLM32,
       PreviousUninstallSubkey,
       'InstallLocation',
-      InstallDir);
+      MachineInstallDir);
+
+  UserFound := RegQueryStringValue(
+    HKCU,
+    PreviousUninstallSubkey,
+    'InstallLocation',
+    UserInstallDir);
+
+  { Different registered install locations must not trigger cross-scope cleanup. }
+  if MachineFound and UserFound and
+     (CompareText(
+       RemoveBackslashUnlessRoot(MachineInstallDir),
+       RemoveBackslashUnlessRoot(UserInstallDir)) <> 0) then
+  begin
+    Log('Both per-user and all-users installs were found in different folders. ' +
+      'Skipping custom previous-folder cleanup.');
+    Result := False;
+    Exit;
+  end;
+
+  Result := MachineFound or UserFound;
+  if MachineFound then
+    InstallDir := MachineInstallDir
+  else if UserFound then
+    InstallDir := UserInstallDir;
 
   if Result then
     InstallDir := RemoveBackslashUnlessRoot(InstallDir);

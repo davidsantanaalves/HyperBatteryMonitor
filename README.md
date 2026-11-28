@@ -36,6 +36,12 @@ The application provides a convenient way to monitor your headset directly from 
 * 🪟 Native Windows / Windows Forms interface
 * 🚀 Lightweight and designed to run continuously in the background
 
+## What's New in Version 2.5.0
+
+Compatible headsets can use event-driven status updates, with Polling and Listen-only options where supported. Device Settings can change Auto Power-Off on compatible devices. Device selection previews battery level, estimated runtime, and verified Auto Power-Off where available. The release adds Cloud Stinger Core Wireless DTS support, optional local diagnostics, and improvements to the tray, Settings, and installer.
+
+See the [v2.5.0 release notes](Release/ReleaseNotes-v2.5.0.md) for details and hardware limitations.
+
 ## What's New in Version 2.4.1
 
 Version 2.4.1 is a security maintenance release that updates the .NET 10 runtime bundled with the self-contained Windows application from **10.0.12** to **10.0.15**, incorporating Microsoft's runtime security fixes.
@@ -101,11 +107,11 @@ The device monitor provides a more complete overview of the current headset stat
 * Charging state
 * Microphone state, when supported
 
-The same information is also available from the system tray context menu and tooltip.
+The tray menu and tooltip show available device status. When a selected headset is disconnected, the tooltip shows its model, connection state, and selected monitoring mode.
 
 ## Supported Devices
 
-Version 2.4.0 retains the ten original headset registrations and adds ten further model/receiver registrations. Cloud Stinger Core Wireless DTS support is being introduced in **v2.5.0 Beta 3**. The table below includes this upcoming addition. Some variants are grouped under the same headset name below. Feature availability depends on the receiver, firmware and connection method; not all new variants have been validated on physical hardware.
+Version 2.4.0 retains the ten original headset registrations and adds ten further model/receiver registrations. Version 2.5.0 adds support for Cloud Stinger Core Wireless DTS. Some variants are grouped under the same headset name below. Feature availability depends on the receiver, firmware and connection method; not all new variants have been validated on physical hardware.
 
 ### Feature availability
 
@@ -134,7 +140,7 @@ Version 2.4.0 retains the ten original headset registrations and adds ten furthe
 
 **¹ Cloud Stinger 3 charging state** may depend on supported device notifications. Availability in the matrix indicates an implemented capability, not universal validation of each headset firmware/receiver revision.
 
-**² Cloud Stinger Core Wireless DTS microphone state (v2.5.0 Beta 3)** is event-driven: after starting monitoring, reconnecting or recovering the microphone listener, it remains **N/A** until the microphone boom is raised or lowered. If this optional listener fails, battery/charging monitoring continues and the microphone returns to **N/A**. Recovery is attempted during an existing successful battery poll, no sooner than ten seconds after failure; there is no extra microphone polling or query traffic. The original Kingston and PlayStation receiver variants do not have verified mute support. Automated regression checks are documented in [Tests/StingerCore](Tests/StingerCore/README.md).
+**² Cloud Stinger Core Wireless DTS microphone state** is event-driven: after starting monitoring, reconnecting or recovering the microphone listener, it remains **N/A** until the microphone boom is raised or lowered. If this optional listener fails, battery/charging monitoring continues and the microphone returns to **N/A**. Recovery is attempted during an existing successful battery poll, no sooner than ten seconds after failure; there is no extra microphone polling or query traffic. The original Kingston and PlayStation receiver variants do not have verified mute support. Automated regression checks are documented in [Tests/StingerCore](Tests/StingerCore/README.md).
 
 **Dedicated dongle and TIO support:** existing Cloud III S and Cloud Flight 2 dedicated-dongle configurations remain supported. Selected Cloud III S and Cloud Flight 2 variants can also be monitored through a compatible HyperX Three-In-One (TIO) receiver, one headset at a time. TIO slot selection and other new hardware combinations may vary by device and firmware.
 
@@ -188,7 +194,7 @@ These screenshots illustrate earlier versions.
 
 Download the latest version from the **Releases** section of this repository.
 
-Run the installer and follow the installation instructions. The latest Stable installer is named `HyperBatteryMonitor-Setup-v2.4.1.exe`.
+Run the installer and follow the installation instructions. The v2.5.0 Stable installer is named `HyperBatteryMonitor-Setup-v2.5.0.exe`.
 
 After installation, Hyper Battery Monitor runs in the Windows system tray.
 
@@ -299,11 +305,11 @@ These options can be configured independently through the Settings window.
 
 ## Project Status
 
-**Version:** 2.4.1
+**Version:** 2.5.0
 
 **Status:** Stable release
 
-Version 2.4.1 updates the bundled .NET 10 runtime to 10.0.15 for security maintenance. Headset compatibility and the features introduced in version 2.4.0 remain unchanged.
+Version 2.5.0 adds device settings, event-driven monitoring, and Cloud Stinger Core Wireless DTS compatibility.
 
 The project remains under active development, and additional devices and features may be added in future versions.
 
