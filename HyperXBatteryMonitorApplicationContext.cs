@@ -686,10 +686,11 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         List<string> lines = new()
         {
             ApplicationRuntime.TestIndicator + deviceName,
-            status,
-            $"{L("SidebarBattery")}: {batteryValue}"
+            status
         };
-        bool microphoneSupported = selected &&
+        if (connected)
+            lines.Add($"{L("SidebarBattery")}: {batteryValue}");
+        bool microphoneSupported = connected &&
             HyperXDeviceManager.SupportsMicrophoneMuteMonitoring(model, _device);
         if (microphoneSupported)
         {
@@ -699,7 +700,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
                 : L("SidebarWaiting");
             lines.Add($"{L("SidebarMicrophone")}: {microphoneValue}");
         }
-        bool powerOffSupported = selected &&
+        bool powerOffSupported = connected &&
             HyperXDeviceManager.SupportsAutoPowerOff(model) &&
             (!connected || _device is IAutoPowerOffDevice { SupportsAutoPowerOff: true });
         if (powerOffSupported)
