@@ -162,33 +162,45 @@ Cloud Mix 2 supports battery and microphone mute monitoring; charging-state moni
 
 These screenshots illustrate earlier versions.
 
-### Device selection
+### Device selection and configuration
 
-<img width="762" height="552" alt="01 device" src="https://github.com/user-attachments/assets/f0c9ed15-3635-4309-8d34-7ccacedc22a8" />
+<img width="762" height="552" alt="image" src="https://github.com/user-attachments/assets/1f09c2af-b58f-427c-bb1d-4fbe0a71d7e5" /><br>
 
-<img width="440" height="250" alt="01 device-detecting" src="https://github.com/user-attachments/assets/6c605a78-12ce-4b5a-90d4-d8e01cd11cc4" />
+<img width="440" height="250" alt="01 device-detecting" src="https://github.com/user-attachments/assets/6c605a78-12ce-4b5a-90d4-d8e01cd11cc4" /><br>
+
+<img width="556" height="460" alt="image" src="https://github.com/user-attachments/assets/1fd2375f-38bb-40a8-9954-ca6a5e74915c" />
+
 
 ### Interface options
 
-<img width="758" height="552" alt="02 Interface" src="https://github.com/user-attachments/assets/fecaf2eb-70eb-436d-a553-1c5c380d8e67" />
+<img width="762" height="552" alt="image" src="https://github.com/user-attachments/assets/fe0b1da0-2997-476b-ba7f-19e4549522bc" />
+
 
 ### Battery monitor options
 
-<img width="758" height="552" alt="03 Battery Monitor" src="https://github.com/user-attachments/assets/9000017a-50f4-4310-98db-d1d851314709" />
+<img width="762" height="552" alt="image" src="https://github.com/user-attachments/assets/0bf53fad-a60b-4560-bf3a-041b128f9b7b" />
 
-<img width="460" height="522" alt="04 Customize Dynamic Icons Colors" src="https://github.com/user-attachments/assets/4bcc7cc4-5b37-47dc-a950-a00a357dc3c5" />
+<img width="500" height="561" alt="image" src="https://github.com/user-attachments/assets/322c20c8-7a1d-481d-b730-bd8d4ae13fc6" />
+
 
 ### Notifications options
 
-<img width="758" height="552" alt="05 Notifications" src="https://github.com/user-attachments/assets/f52cf1bd-6746-4c30-a3fc-7bfda39bf9f3" />
+<img width="762" height="552" alt="image" src="https://github.com/user-attachments/assets/88310ad0-7fe8-436b-94de-2c4634dcc339" />
 
-### System Tray Context Menu
 
-<img width="168" height="245" alt="07 Context Menu" src="https://github.com/user-attachments/assets/c5b0377a-6e1f-473a-8346-8ebca2c369dc" />
+### About, Auto-update and Diagnostics
 
-### System Tray Icon and device monitoring
+<img width="762" height="552" alt="image" src="https://github.com/user-attachments/assets/b728b691-16a8-4e9f-a347-29c8d8e28d52" />
 
-<img width="132" height="144" alt="08 Tooltip" src="https://github.com/user-attachments/assets/7667b4f4-7b0f-4784-b525-27dd48dfb6d9" />
+<img width="680" height="715" alt="image" src="https://github.com/user-attachments/assets/a76a0278-864f-4bb1-b9a1-5246ce6c9a55" />
+
+
+### System Tray
+
+<img width="190" height="237" alt="image" src="https://github.com/user-attachments/assets/98b5f177-6d42-4778-8d08-9f0d58e882c4" /><br>
+
+<img width="156" height="121" alt="image" src="https://github.com/user-attachments/assets/4b21ff72-4b1b-4c9b-8dc3-56cd113e5998" />
+
 
 ## Installation
 
