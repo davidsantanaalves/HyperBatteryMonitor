@@ -13,7 +13,7 @@
 [![Windows 10 or later](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#requirements)
 
 <!-- The installer name includes the version. Update the URL, accessible text and installation link together for each stable release. -->
-<a href="https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/download/v2.5.0/HyperBatteryMonitor-Setup-v2.5.0.exe" title="Download Hyper Battery Monitor v2.5.0 for Windows (.exe)"><img src="Assets/Branding/download-windows.svg" alt="Download Hyper Battery Monitor v2.5.0 for Windows (.exe)" height="56"></a> &nbsp; <a href="https://apps.microsoft.com/detail/9N4G6WKMM4QJ"><img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get Hyper Battery Monitor from the Microsoft Store" height="56"></a>
+<a href="https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/download/v2.5.0/HyperBatteryMonitor-Setup-v2.5.0.exe" title="Download Hyper Battery Monitor v2.5.0 for Windows (.exe)"><img src="Assets/Branding/download-windows.svg" alt="Download Hyper Battery Monitor v2.5.0 for Windows (.exe)" width="204" height="56"></a> &nbsp; <a href="https://apps.microsoft.com/detail/9N4G6WKMM4QJ"><img src="Assets/Branding/download-microsoft-store.svg" alt="Get Hyper Battery Monitor from the Microsoft Store" width="204" height="56"></a>
 
 [Supported devices](#supported-devices) · [Installation](#installation) · [Screenshots](#screenshots) · [Release notes](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/latest)
 
