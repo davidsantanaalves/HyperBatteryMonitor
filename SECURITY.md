@@ -14,7 +14,7 @@ Security maintenance is focused on the latest stable release.
 
 ## First GitHub installation or upgrade to 2.5.1
 
-**GitHub publication was authorized before Microsoft Store certification. Independent verification of the initial trust record is pending until the official Store package becomes available.** Wait until the official [Microsoft Store listing](https://apps.microsoft.com/detail/9N4G6WKMM4QJ) delivers 2.5.1.0 with its trust record. The Store edition uses Store updates. You can check the record on another trusted Windows machine or a separate profile with the Store edition installed. Avoid running two editions against the same data.
+**The official [Microsoft Store listing](https://apps.microsoft.com/detail/9N4G6WKMM4QJ) delivers 2.5.1.0 with its trust record.** On December 25, 2026, the record in the installed Store package was checked. Its version and both key fingerprints matched the expected values, and its Setup SHA-256 matched the installer published on GitHub. Use the steps below to verify your own download independently. The Store edition uses Store updates. You can check the record on another trusted Windows machine or a separate profile with the Store edition installed. Avoid running two editions against the same data.
 
 1. In Windows PowerShell, locate the installed Store package and read its record. Use the installed package, never a file copied from GitHub or a sideloaded upload bundle.
 
