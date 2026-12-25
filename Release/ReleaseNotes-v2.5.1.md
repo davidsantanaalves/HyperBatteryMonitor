@@ -1,7 +1,5 @@
 ## Hyper Battery Monitor 2.5.1 Stable
 
-**First installation and upgrades from older clients** — The maintainer authorized GitHub publication ahead of Microsoft Store certification. Independent verification of the initial trust record is pending until the official Store package becomes available. For a verified first installation, wait for Store version 2.5.1.0 and compare Setup against its installed HBM-Trust.txt before running it. The digests below help detect transfer errors. The Store provides the independent reference. [Verification instructions](https://github.com/davidsantanaalves/HyperBatteryMonitor/blob/v2.5.1/SECURITY.md#first-github-installation-or-upgrade-to-251)
-
 ### What's improved
 
 - **Security.** The GitHub updater checks an ECDSA P-256 signed manifest against an embedded public key and verifies the installer’s size and SHA-256. It rejects stale or altered offers and requires online verification even for cached installers. Battery monitoring works offline. The manifest authenticates HBM updates within the client. Windows may still show an unknown publisher warning.
