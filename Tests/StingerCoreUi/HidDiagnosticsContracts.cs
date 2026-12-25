@@ -382,6 +382,13 @@ internal static class HidDiagnosticsContracts
             return stream;
         }
         void UseFiles() => open.SetValue(null, originalOpen);
+        // Elevated tokens can default file ownership to Administrators. Create fixtures as HBM creates its logs.
+        Stream CreateLog(string path) => ((Func<string, Stream>)originalOpen!)(path);
+        void WriteLog(string path, string text)
+        {
+            using var writer = new StreamWriter(CreateLog(path));
+            writer.Write(text);
+        }
         void CheckOrder(params string[] expected) =>
             Check(Transitions.SequenceEqual(expected), string.Join(", ", Transitions));
 
@@ -507,7 +514,7 @@ internal static class HidDiagnosticsContracts
             original = Deadline();
             first = Worker()!;
             string kept = Path.Combine(folder, "HBM-20261213-123456-42-001.jsonl");
-            File.WriteAllText(kept, "keep");
+            WriteLog(kept, "keep");
             timeout.SetValue(null, TimeSpan.Zero);
             Check(!await clear() && !Enabled() && Worker() == first && File.Exists(kept), "drain timeout");
             start();
@@ -528,7 +535,7 @@ internal static class HidDiagnosticsContracts
             write("Test.ImmediateFailed", null);
             await blocked.Entered.Task.WaitAsync(bound);
             kept = Path.Combine(folder, "HBM-20261213-123456-42-001.jsonl");
-            File.WriteAllText(kept, "keep");
+            WriteLog(kept, "keep");
             var pending = clear();
             Check(!pending.IsCompleted && !await clear(), "concurrent clear");
             UseFiles();
@@ -563,7 +570,7 @@ internal static class HidDiagnosticsContracts
                 Check(capture(1, true), "maintenance setup");
                 await blocked.Entered.Task.WaitAsync(bound);
                 kept = Path.Combine(folder, "HBM-20261213-123456-42-001.jsonl");
-                File.WriteAllText(kept, "keep");
+                WriteLog(kept, "keep");
                 pending = clear();
                 Check(!pending.IsCompleted && !Enabled() && File.Exists(kept), "premature delete");
                 if (manual) Check(stop(), "maintenance stop");
@@ -586,7 +593,7 @@ internal static class HidDiagnosticsContracts
                 "HBM-nested.jsonl");
             File.WriteAllText(other, "untouched");
             File.WriteAllText(nested, "untouched");
-            using (File.Open(kept, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read))
+            using (CreateLog(kept))
                 Check(!await clear() && File.Exists(kept) && Enabled(), "failed deletion");
             Check(await clear() && !File.Exists(kept) && File.Exists(other) && File.Exists(nested) &&
                 Flag("IsEssentialLoggingEnabled"), "deletion scope");
@@ -725,7 +732,7 @@ internal static class HidDiagnosticsContracts
             string previousDirectory = Environment.CurrentDirectory;
             string sentinel = Path.Combine(Directory.CreateDirectory(folder).FullName,
                 "HBM-20261213-120000-1-001.jsonl");
-            File.WriteAllText(sentinel, "keep");
+            WriteLog(sentinel, "keep");
             File.SetLastWriteTimeUtc(sentinel, DateTime.UtcNow.AddDays(-20));
             File.WriteAllText(session, valid);
             try
@@ -913,7 +920,7 @@ internal static class HidDiagnosticsContracts
                     string bytes = File.ReadAllText(session);
                     var deadline = JsonSerializer.Deserialize<Dictionary<string, long>>(bytes)!["DeadlineUtcTicks"];
                     kept = Path.Combine(folder, "HBM-20261213-103200-4-001.jsonl");
-                    File.WriteAllText(kept, "keep");
+                    WriteLog(kept, "keep");
                     File.SetLastWriteTimeUtc(kept, DateTime.UtcNow.AddDays(-20));
                     start();
                     Check(await retry() && Flag("IsEssentialLoggingEnabled"), "non-owner essential");
