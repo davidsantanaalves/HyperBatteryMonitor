@@ -129,10 +129,11 @@ public sealed class HyperXDeviceManager : IDisposable
     public IReadOnlyList<IHyperXDevice> DiscoverDevices()
     {
         DisposeDevices();
+        var snapshot = HidConnection.EnumerateDevicePaths();
 
         foreach (HyperXDeviceRegistration registration in SupportedDevices)
         {
-            string? devicePath = HidConnection.FindDevice(registration.Definition);
+            string? devicePath = HidConnection.UniquePath(registration.Definition, snapshot);
 
             if (string.IsNullOrWhiteSpace(devicePath))
                 continue;
@@ -166,30 +167,8 @@ public sealed class HyperXDeviceManager : IDisposable
         // A model selected in the current UI gets a receiver-aware dispatcher.
         if (TryGetReceiverFamily(selectedDeviceName, out string? modelName))
         {
-            // Beta 4 Cloud III original-receiver experiment: bypass the receiver
-            // dispatcher only when the original 03F0:05B7 is physically present
-            // and there is no competing 0FCC receiver to disambiguate. The
-            // common monitor then selects its listen-only code path. All other
-            // device families and mixed-receiver cases retain receiver routing.
-            if (AppReleaseInfo.IsBeta &&
-                string.Equals(modelName, "HyperX Cloud III", StringComparison.OrdinalIgnoreCase) &&
-                HidConnection.FindDevice(Cloud3WirelessDevice.Definition) is not null &&
-                HidConnection.FindDevice(Cloud3WirelessAlternateReceiverDevice.Definition) is null)
-            {
-                return new Cloud3WirelessDevice();
-            }
-
             IReadOnlyList<HyperXDeviceRegistration> registrations = GetReceiverCandidates(modelName!);
-            if (AppReleaseInfo.IsBeta && mode == DeviceMonitoringMode.ListenOnly &&
-                SupportsListenOnlyMonitoring(modelName))
-            {
-                IHyperXDevice? soleDedicated = CreateUnambiguousPassiveDriver(registrations);
-                if (soleDedicated != null)
-                    return soleDedicated;
-            }
-            IHyperXDevice receiverDevice = new ReceiverAwareDevice(modelName!, registrations);
-            // If there is no unambiguous dedicated HID endpoint, retain the
-            // original receiver validation and Bluetooth fallback behavior.
+            var receiverDevice = new ReceiverAwareDevice(modelName!, registrations, mode);
             return BluetoothBatteryProbe.SupportsModel(modelName!)
                 ? new BluetoothFallbackDevice(receiverDevice, modelName!)
                 : receiverDevice;
@@ -198,15 +177,8 @@ public sealed class HyperXDeviceManager : IDisposable
         HyperXDeviceRegistration? registration = FindRegistration(selectedDeviceName);
         if (registration == null)
             return null;
-        if (AppReleaseInfo.IsBeta && mode == DeviceMonitoringMode.ListenOnly &&
-            SupportsListenOnlyMonitoring(selectedDeviceName))
-        {
-            IHyperXDevice? soleDedicated = CreateUnambiguousPassiveDriver(new[] { registration });
-            if (soleDedicated != null)
-                return soleDedicated;
-        }
-        IHyperXDevice device = new ReceiverAwareDevice(registration.Definition.Name,
-            new[] { registration });
+        var device = new ReceiverAwareDevice(registration.Definition.Name,
+            new[] { registration }, mode);
         // Keep the same parser and HID command per registration; only endpoint
         // resolution and battery validation are shared across all models.
         string name = registration.Definition.Name;
@@ -227,33 +199,10 @@ public sealed class HyperXDeviceManager : IDisposable
             StringComparison.OrdinalIgnoreCase);
     }
 
-    // Only headset families whose existing HID readers parse independent battery
-    // notifications. TIO-only routes, Bluetooth and Feature-report-only models are
-    // not eligible for strict passive mode.
-    private static IHyperXDevice? CreateUnambiguousPassiveDriver(
-        IEnumerable<HyperXDeviceRegistration> registrations)
-    {
-        // Do not guess among multiple collections/dongles or substitute a TIO
-        // receiver. Preserving the concrete driver permits listening while
-        // its RF headset is off, without repeated receiver-verification queries.
-        var candidates = registrations
-            .Where(r => r.Definition.ProductId != 0x01BF &&
-                HidConnection.CountMatchingDevicePaths(r.Definition) == 1)
-            .SelectMany(r => HidConnection.EnumerateControlEndpoints(r.Definition)
-                .Select(endpoint => (Registration: r, Endpoint: endpoint)))
-            .Take(2).ToArray();
-        if (candidates.Length != 1)
-            return null;
-
-        IHyperXDevice device = candidates[0].Registration.Factory();
-        if (device is not IListenOnlyHidDevice ||
-            device is not IBetaBatteryNotificationDevice { SupportsUnsolicitedBatteryNotifications: true })
-        {
-            device.Dispose();
-            return null;
-        }
-        return device;
-    }
+    internal static DeviceMonitoringMode DisplayMode(DeviceMonitoringMode requested, IHyperXDevice? device) =>
+        device is { IsConnected: true, Battery: >= 0 and <= 100 } &&
+        device is not IListenOnlyHidDevice { IsListening: true }
+            ? DeviceMonitoringMode.Polling : requested;
 
     public static bool SupportsListenOnlyMonitoring(string? selectedDeviceName)
     {
@@ -316,9 +265,22 @@ public sealed class HyperXDeviceManager : IDisposable
         return registration?.Definition.RequiresDedicatedDongle == true;
     }
 
-    public static async Task<IReadOnlyList<string>> ProbeResponsiveDevicesAsync(
-        CancellationToken cancellationToken = default)
+    public static Task<IReadOnlyList<string>> ProbeResponsiveDevicesAsync(
+        CancellationToken cancellationToken = default) =>
+        ProbeResponsiveDevicesAsync(cancellationToken, null);
+
+    internal static async Task<IReadOnlyList<string>> ProbeResponsiveDevicesAsync(
+        CancellationToken cancellationToken, Action? onThreeInOne)
     {
+        // SetupAPI and the first Connect can both block before any asynchronous I/O.
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        cancellationToken.ThrowIfCancellationRequested();
+        var snapshot = HidConnection.EnumerateDevicePaths();
+        if (onThreeInOne != null && snapshot.Any(path =>
+            path.Contains(ThreeInOneReceiverInterfacePattern, StringComparison.OrdinalIgnoreCase) ||
+            path.Contains(ThreeInOneAlternateReceiverInterfacePattern, StringComparison.OrdinalIgnoreCase)))
+            onThreeInOne();
+
         List<string> detected = new();
         // Probe model families through the exact same receiver resolver that
         // normal selection uses. Avoid 19 independent uncoordinated probes.
@@ -337,10 +299,11 @@ public sealed class HyperXDeviceManager : IDisposable
         foreach (var (model, registrations) in searches)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using IHyperXDevice device = new ReceiverAwareDevice(model, registrations);
+            using var device = new ReceiverAwareDevice(model, registrations);
             try
             {
-                if (!device.Connect()) continue;
+                if (!device.Connect(snapshot)) continue;
+                cancellationToken.ThrowIfCancellationRequested();
                 int? battery = await device.QueryBatteryAsync(cancellationToken)
                     .ConfigureAwait(false);
                 if (battery is >= 0 and <= 100)
@@ -372,17 +335,16 @@ public sealed class HyperXDeviceManager : IDisposable
             : null;
     }
 
+    internal static bool IsKnownEndpoint(string key) => SupportedDevices.Any(item =>
+    {
+        var d = item.Definition;
+        return key == HidEndpointPreferenceStore.Key(d.Name, d.VendorId, d.ProductId) ||
+            key == HidEndpointPreferenceStore.Key(GetSelectionModelName(d.Name), d.VendorId, d.ProductId);
+    });
+
     internal static bool IsSupportedDeviceName(string? selectedDeviceName) =>
         FindRegistration(selectedDeviceName) != null ||
         TryGetReceiverFamily(selectedDeviceName, out _);
-
-    internal static bool IsThreeInOneReceiverPresent() =>
-        !string.IsNullOrWhiteSpace(
-            HidConnection.FindDeviceByInterfacePattern(
-                ThreeInOneReceiverInterfacePattern)) ||
-        !string.IsNullOrWhiteSpace(
-            HidConnection.FindDeviceByInterfacePattern(
-                ThreeInOneAlternateReceiverInterfacePattern));
 
     internal static string NormalizeSupportedDeviceName(string value) =>
         NormalizeDeviceName(value);

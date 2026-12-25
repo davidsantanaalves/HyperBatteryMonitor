@@ -16,7 +16,7 @@ public sealed partial class SettingsForm : Form
 {
     private readonly AppSettings _settings;
     private readonly UpdateCoordinator? _updateCoordinator;
-    private readonly Func<Task<bool>>? _installDownloadedUpdateAsync;
+    private readonly Func<UpdateSnapshot, Task<bool>>? _installDownloadedUpdateAsync;
     private UpdateChannel _pendingUpdateChannel;
     private bool _pendingUpdateChannelUserSelected;
     private UpdateDownloadMode _pendingUpdateDownloadMode;
@@ -29,17 +29,11 @@ public sealed partial class SettingsForm : Form
     private ThemeOptionControl _lightThemeOption = null!;
     private ThemeOptionControl _darkThemeOption = null!;
     private ThemeOptionControl _systemThemeOption = null!;
-    private Label _deviceStatusLabel = null!;
-    private Label _deviceStatusDescriptionLabel = null!;
-    private Label _batteryValueLabel = null!;
-    private Label _chargingLabel = null!;
     private Label _wirelessTechnologyValueLabel = null!;
     private Label _connectionMethodValueLabel = null!;
     private Label _wirelessRangeValueLabel = null!;
     private Label _batteryLifeValueLabel = null!;
     private Label _chargeTimeValueLabel = null!;
-    private StatusDotControl _deviceStatusDot = null!;
-    private BatteryIconControl _batteryIcon = null!;
     private readonly Panel _pageHost;
     private TableLayoutPanel? _activePageLayout;
     private ThemedVerticalScrollBar? _pageHostScrollBar;
@@ -60,9 +54,7 @@ public sealed partial class SettingsForm : Form
     private StatusDotControl _sidebarStatusDot = null!;
     private Label _sidebarBatteryTitleLabel = null!;
     private Label _sidebarBatteryLabel = null!;
-    private BatteryIconControl _sidebarBatteryIcon = null!;
     private Label _sidebarMicrophoneTitleLabel = null!;
-    private PictureBox _sidebarMicrophoneIcon = null!;
     private Label _sidebarMicrophoneLabel = null!;
     private Label _sidebarAutoPowerOffTitleLabel = null!;
     private Label _sidebarAutoPowerOffLabel = null!;
@@ -74,8 +66,6 @@ public sealed partial class SettingsForm : Form
     private PngIconControl _sidebarPowerOffSummaryGlyph = null!;
     private PngIconControl _sidebarMonitoringSummaryGlyph = null!;
     private string? _sidebarImageFileName;
-    private bool? _sidebarMicrophoneIconDark;
-    private bool? _sidebarMicrophoneIconUsesMuteAsset;
     private readonly Dictionary<string, SidebarItem> _navButtons = new();
     private IHyperXDevice? _device;
     private AppLanguage _selectedLanguage;
@@ -134,11 +124,7 @@ public sealed partial class SettingsForm : Form
     private const int SidebarStatusDotLogicalSize = 18;
     private const int SidebarStatusTextVerticalOffsetLogical = 1;
     private const int SidebarBatteryRowLogicalTop = 128;
-    private const int SidebarBatteryIconLogicalTop = 122;
-    private const int SidebarBatteryIconLogicalSize = 32;
     private const int SidebarMicrophoneRowLogicalTop = 160;
-    private const int SidebarMicrophoneIconLogicalTop = 157;
-    private const int SidebarMicrophoneIconLogicalSize = 25;
     private const int SidebarContentRightInsetLogical = 0;
     private const string MicrophoneOpenIconAssetName = "mic";
     private const string MicrophoneMutedIconAssetName = "mute";
@@ -158,15 +144,11 @@ public sealed partial class SettingsForm : Form
         ApplyTitleBarTheme(EffectiveTheme == AppTheme.Dark);
         ApplyCurrentScrollThemes(EffectiveTheme == AppTheme.Dark);
         PositionFooter();
-        _iconCache.ClearBitmaps();
-        WarmUpIcons();
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
-        _iconCache.ClearBitmaps();
-        WarmUpIcons();
         _sidebar.Invalidate();
 
         if (IsHandleCreated && !IsDisposed && !Disposing)
@@ -263,7 +245,7 @@ public sealed partial class SettingsForm : Form
         bool isCharging,
         TimeSpan? batteryRemainingTime,
         UpdateCoordinator? updateCoordinator,
-        Func<Task<bool>>? installDownloadedUpdateAsync)
+        Func<UpdateSnapshot, Task<bool>>? installDownloadedUpdateAsync)
     {
         _settings = settings;
         _updateCoordinator = updateCoordinator;
@@ -315,7 +297,11 @@ public sealed partial class SettingsForm : Form
         DoubleBuffered = true;
         BackColor = LightBackground;
         Font = new Font("Segoe UI", 9.5f);
-        Icon = LoadApplicationIcon();
+        if (LoadApplicationIcon() is { } icon)
+        {
+            Icon = icon;
+            Disposed += (_, _) => icon.Dispose();
+        }
 
         _sidebar = new Panel
         {
@@ -410,13 +396,6 @@ public sealed partial class SettingsForm : Form
             BackColor = Color.Transparent
         };
 
-        _sidebarBatteryIcon = new BatteryIconControl
-        {
-            Size = new Size(SidebarBatteryIconLogicalSize, SidebarBatteryIconLogicalSize),
-            Location = new Point(SidebarIconColumnLogicalLeft, SidebarBatteryIconLogicalTop),
-            DarkMode = false
-        };
-
         _sidebarBatteryLabel = new Label
         {
             AutoSize = false,
@@ -435,16 +414,6 @@ public sealed partial class SettingsForm : Form
             Text = L("SidebarMicrophone"),
             TextAlign = ContentAlignment.MiddleLeft,
             Font = new Font("Segoe UI", 8.5f),
-            BackColor = Color.Transparent
-        };
-
-        _sidebarMicrophoneIcon = new PictureBox
-        {
-            SizeMode = PictureBoxSizeMode.Zoom,
-            Size = new Size(SidebarMicrophoneIconLogicalSize, SidebarMicrophoneIconLogicalSize),
-            Location = new Point(
-                SidebarIconColumnLogicalLeft + (SidebarIconColumnLogicalWidth - SidebarMicrophoneIconLogicalSize + 1) / 2,
-                SidebarMicrophoneIconLogicalTop),
             BackColor = Color.Transparent
         };
 
@@ -474,8 +443,6 @@ public sealed partial class SettingsForm : Form
         _sidebarStatusDot.Bounds = new Rectangle(59, 42, 18, 18);
         _sidebarStatusLabel.Bounds = new Rectangle(80, 42, 83, 20);
         _sidebarStatusLabel.Font = new Font("Segoe UI", 8f);
-        _sidebarBatteryIcon.Visible = false;
-        _sidebarMicrophoneIcon.Visible = false;
         _sidebarBatteryTitleLabel.Font = new Font("Segoe UI", 7.8f);
         _sidebarBatteryTitleLabel.AutoEllipsis = false;
         _sidebarBatteryLabel.Font = new Font("Segoe UI Semibold", 7.5f);
@@ -510,10 +477,8 @@ public sealed partial class SettingsForm : Form
         _sidebarDeviceCard.Controls.Add(_sidebarStatusDot);
         _sidebarDeviceCard.Controls.Add(_sidebarStatusLabel);
         _sidebarDeviceCard.Controls.Add(_sidebarBatteryTitleLabel);
-        _sidebarDeviceCard.Controls.Add(_sidebarBatteryIcon);
         _sidebarDeviceCard.Controls.Add(_sidebarBatteryLabel);
         _sidebarDeviceCard.Controls.Add(_sidebarMicrophoneTitleLabel);
-        _sidebarDeviceCard.Controls.Add(_sidebarMicrophoneIcon);
         _sidebarDeviceCard.Controls.Add(_sidebarMicrophoneLabel);
         _sidebarDeviceCard.Controls.Add(_sidebarSummaryDivider);
         _sidebarDeviceCard.Controls.Add(_sidebarBatterySummaryGlyph);
@@ -570,8 +535,6 @@ public sealed partial class SettingsForm : Form
         PositionWindowAtTop();
         RefreshDeviceStatus();
 
-        SubscribeToDeviceStatusEvents(_device);
-        FormClosed += SettingsForm_FormClosed;
         FormClosing += (_, e) =>
         {
             if (_autoPowerOffApplying) e.Cancel = true;
@@ -605,8 +568,7 @@ public sealed partial class SettingsForm : Form
             BeginInvoke((MethodInvoker)RefreshRuntimeStatusSummary);
             return;
         }
-        if (_deviceSelector != null)
-            RefreshDeviceStatus();
+        RefreshDeviceStatus();
     }
 
     internal void SetDevice(IHyperXDevice? device)
@@ -620,8 +582,6 @@ public sealed partial class SettingsForm : Form
             return;
         }
 
-        UnsubscribeFromDeviceStatusEvents(_device);
-
         _runtimeDevice = device;
         _device = device;
         _runtimeIsCharging = false;
@@ -629,47 +589,24 @@ public sealed partial class SettingsForm : Form
         _runtimeBatteryRemainingTime = null;
         _batteryRemainingTime = null;
 
-        SubscribeToDeviceStatusEvents(_device);
         RefreshDeviceStatus();
     }
 
-    internal void SetBatteryRemainingTime(TimeSpan? batteryRemainingTime)
+    internal void SetBatteryStatus(bool charging, TimeSpan? batteryRemainingTime)
     {
-        if (IsDisposed || !IsHandleCreated)
-            return;
-
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
         if (InvokeRequired)
         {
-            BeginInvoke(new Action(() =>
-                SetBatteryRemainingTime(batteryRemainingTime)));
-            return;
-        }
-
-        _runtimeBatteryRemainingTime = batteryRemainingTime;
-
-        if (_devicePreviewMonitor != null)
-            return;
-
-        _batteryRemainingTime = batteryRemainingTime;
-        RefreshDeviceStatus();
-    }
-
-    internal void SetCharging(bool charging)
-    {
-        if (IsDisposed || !IsHandleCreated) return;
-        if (InvokeRequired)
-        {
-            BeginInvoke(new Action(() => SetCharging(charging)));
+            BeginInvoke(new Action(() => SetBatteryStatus(charging, batteryRemainingTime)));
             return;
         }
 
         _runtimeIsCharging = charging;
-
-        if (_devicePreviewMonitor != null)
-            return;
+        _runtimeBatteryRemainingTime = batteryRemainingTime;
+        if (_devicePreviewMonitor != null) return;
 
         _isCharging = charging;
+        _batteryRemainingTime = batteryRemainingTime;
         RefreshDeviceStatus();
     }
-
 }

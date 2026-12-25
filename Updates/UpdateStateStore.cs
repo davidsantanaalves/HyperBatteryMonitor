@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using HyperXBatteryTray.Settings;
 
 namespace HyperXBatteryTray.Updates;
 
@@ -11,10 +12,11 @@ internal sealed class UpdateStateStore
 {
     private const string UpdatesDirectory = "Updates";
     private const string StateFileName = "downloaded-update.json";
+    internal const int MetadataLimit = 16384;
     private const string InstallerPrefix = "HyperBatteryMonitor-Setup-v";
     private const string InstallerSuffix = ".exe";
     private static readonly TimeSpan ReminderInterval = TimeSpan.FromHours(24);
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, AllowDuplicateProperties = false };
 
     private readonly string _cacheDirectory;
     private readonly string _stateFile;
@@ -34,6 +36,12 @@ internal sealed class UpdateStateStore
 
     internal string CacheDirectory => _cacheDirectory;
 
+    internal void EnsureCacheDirectory()
+    {
+        if ((Directory.CreateDirectory(_cacheDirectory).Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Unsafe update directory.");
+    }
+
     /// <summary>
     /// Removes abandoned, GUID-named partial transfers after an interrupted run.
     /// Never deletes persisted update metadata or a completed installer.
@@ -43,11 +51,8 @@ internal sealed class UpdateStateStore
     {
         try
         {
-            if (!Directory.Exists(_cacheDirectory))
-                return;
-
-            foreach (string path in Directory.EnumerateFiles(_cacheDirectory, "*.download",
-                         SearchOption.TopDirectoryOnly))
+            using var pin = ProfileFile.PinDirectory(_cacheDirectory);
+            foreach (string path in Directory.EnumerateFiles(_cacheDirectory, "*.download").Take(256))
             {
                 string name = Path.GetFileName(path);
                 // UpdateDownloader uses exactly .{32-character-hex-guid}.download.
@@ -56,18 +61,7 @@ internal sealed class UpdateStateStore
                     !name.Skip(1).Take(32).All(Uri.IsHexDigit))
                     continue;
 
-                try
-                {
-                    if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                        continue;
-
-                    // FileShare.None in the downloader prevents deleting an active transfer.
-                    using (FileStream probe = new(path, FileMode.Open, FileAccess.Read,
-                               FileShare.None)) { }
-                    TryDeleteFile(path);
-                }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                TryDeleteFile(path);
             }
         }
         catch (IOException) { }
@@ -84,12 +78,11 @@ internal sealed class UpdateStateStore
     {
         try
         {
-            if (File.Exists(_stateFile) || !Directory.Exists(_cacheDirectory) ||
-                (File.GetAttributes(_cacheDirectory) & FileAttributes.ReparsePoint) != 0)
-                return;
+            using var pin = ProfileFile.PinDirectory(_cacheDirectory);
+            if (!InstallationGate.IsMissing(_stateFile)) return;
 
             foreach (string file in Directory.EnumerateFiles(_cacheDirectory,
-                         InstallerPrefix + "*" + InstallerSuffix, SearchOption.TopDirectoryOnly))
+                         InstallerPrefix + "*" + InstallerSuffix).Take(256))
             {
                 string name = Path.GetFileName(file);
                 if (!name.StartsWith(InstallerPrefix, StringComparison.Ordinal) ||
@@ -99,15 +92,15 @@ internal sealed class UpdateStateStore
                 string versionText = name.Substring(InstallerPrefix.Length,
                     name.Length - InstallerPrefix.Length - InstallerSuffix.Length);
                 if (!ReleaseVersion.TryParse(versionText, out ReleaseVersion version) ||
-                    !string.Equals(name, GetInstallerFileName(version), StringComparison.Ordinal) ||
-                    (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                    !string.Equals(name, GetInstallerFileName(version), StringComparison.Ordinal))
                     continue;
 
                 TryDeleteFile(file); // In-use Setup files remain until a later run.
             }
 
-            if (!Directory.EnumerateFileSystemEntries(_cacheDirectory).Any())
-                Directory.Delete(_cacheDirectory);
+            if (Directory.EnumerateFileSystemEntries(_cacheDirectory).Any()) return;
+            pin.Dispose();
+            Directory.Delete(_cacheDirectory);
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -130,15 +123,14 @@ internal sealed class UpdateStateStore
         {
             try
             {
-                if (!File.Exists(_stateFile))
-                    return null;
-
-                DownloadedUpdate? update = JsonSerializer.Deserialize<DownloadedUpdate>(
-                    File.ReadAllText(_stateFile), JsonOptions);
+                if (!File.Exists(_stateFile)) return null;
+                using var pin = ProfileFile.PinDirectory(_cacheDirectory);
+                var bytes = ProfileFile.Read(_stateFile, out _, MetadataLimit);
+                var update = JsonSerializer.Deserialize<DownloadedUpdate>(bytes, JsonOptions);
                 return update is not null && TryValidateMetadata(update, out _) ? update : null;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-                    or JsonException or NotSupportedException)
+                    or InvalidDataException or JsonException or NotSupportedException)
             {
                 return null;
             }
@@ -153,12 +145,14 @@ internal sealed class UpdateStateStore
         lock (_gate)
         {
             DownloadedUpdate? old = Load();
-            Directory.CreateDirectory(_cacheDirectory);
+            EnsureCacheDirectory();
 
+            using var pin = ProfileFile.PinDirectory(_cacheDirectory);
             string temporary = _stateFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            using (var file = File.Open(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                JsonSerializer.Serialize(file, update, JsonOptions);
             try
             {
-                File.WriteAllText(temporary, JsonSerializer.Serialize(update, JsonOptions));
                 File.Move(temporary, _stateFile, overwrite: true);
             }
             finally
@@ -183,15 +177,13 @@ internal sealed class UpdateStateStore
     /// Returns a cached installer only after checking its complete size and SHA-256.
     /// No download or network request is performed here.
     /// </summary>
-    public async Task<DownloadedUpdate?> GetVerifiedAsync(CancellationToken cancellationToken = default)
+    internal async Task<DownloadedUpdate?> GetVerifiedAsync(DownloadedUpdate update, CancellationToken cancellationToken)
     {
-        DownloadedUpdate? update = Load();
-        if (update is null)
-            return null;
 
         string path = GetInstallerPath(update);
         try
         {
+            using var pin = ProfileFile.PinDirectory(_cacheDirectory);
             FileInfo info = new(path);
             if (!info.Exists || info.Length != update.SizeBytes ||
                 (info.Attributes & FileAttributes.ReparsePoint) != 0)
@@ -204,6 +196,7 @@ internal sealed class UpdateStateStore
             await using (FileStream stream = new(path, FileMode.Open, FileAccess.Read,
                 FileShare.Read, 131072, FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
+                if (stream.Length != update.SizeBytes) return null;
                 hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
             }
             if (!string.Equals(Convert.ToHexStringLower(hash), update.Sha256,
@@ -241,15 +234,13 @@ internal sealed class UpdateStateStore
             return null;
 
         _ = ReleaseVersion.TryParse(update.Tag, out ReleaseVersion cachedVersion);
-        if (cachedVersion.CompareTo(installed) <= 0 ||
-            (channel == UpdateChannel.Stable && cachedVersion.IsPrerelease) ||
-            (cachedVersion.IsPrerelease && !IsBeta(cachedVersion)))
+        if (!UpdateChannelPolicy.IsEligibleTarget(installed, cachedVersion, channel))
         {
             DiscardIfCurrent(update);
             return null;
         }
 
-        return await GetVerifiedAsync(cancellationToken).ConfigureAwait(false);
+        return await GetVerifiedAsync(update, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -261,8 +252,11 @@ internal sealed class UpdateStateStore
         try
         {
             string file = Path.Combine(_cacheDirectory, "install-result.txt");
-            return File.Exists(file) && string.Equals(File.ReadAllText(file).Trim(),
-                "failed", StringComparison.Ordinal);
+            if (!File.Exists(file)) return false;
+            using var marker = new FileStream(ProfileFile.Open(file), FileAccess.Read);
+            if (marker.Length > 32) return false;
+            using var reader = new StreamReader(marker);
+            return reader.ReadToEnd().Trim() == "failed";
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
@@ -270,9 +264,7 @@ internal sealed class UpdateStateStore
 
     internal void ClearInstallationResult()
     {
-        try { File.Delete(Path.Combine(_cacheDirectory, "install-result.txt")); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        TryDeleteFile(Path.Combine(_cacheDirectory, "install-result.txt"));
     }
 
     public void DeferInstallation(DateTimeOffset now)
@@ -285,12 +277,6 @@ internal sealed class UpdateStateStore
         UpdateReminder(now, defer: false);
     }
 
-    public bool ShouldRemindOnStartup() => Load() is { InstallationDeferred: true };
-
-    public bool ShouldRemindOnSchedule(DateTimeOffset now) =>
-        Load() is { InstallationDeferred: true, NextReminderAtUtc: { } due } &&
-        now.ToUniversalTime() >= due;
-
     /// <summary>Forget a downloaded installer, for example after successful upgrade.</summary>
     public void Discard()
     {
@@ -298,7 +284,7 @@ internal sealed class UpdateStateStore
         {
             DownloadedUpdate? update = Load();
             if (File.Exists(_stateFile))
-                File.Delete(_stateFile);
+                ProfileFile.Delete(_stateFile);
             if (update is not null)
                 TryDeleteFile(GetInstallerPath(update));
             ClearInstallationResult();
@@ -353,16 +339,9 @@ internal sealed class UpdateStateStore
         return true;
     }
 
-    private static bool IsBeta(ReleaseVersion version) =>
-        version.Prerelease is "beta" ||
-        (version.Prerelease?.StartsWith("beta.", StringComparison.Ordinal) ?? false);
-
     private static void TryDeleteFile(string path)
     {
-        try
-        {
-            File.Delete(path);
-        }
+        try { if (File.Exists(path)) ProfileFile.Delete(path); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }

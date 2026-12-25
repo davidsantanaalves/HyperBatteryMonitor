@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
+using HyperXBatteryTray.Settings;
+using HyperXBatteryTray.Diagnostics;
 
 namespace HyperXBatteryTray.Devices;
 
@@ -10,8 +12,9 @@ namespace HyperXBatteryTray.Devices;
 /// </summary>
 internal static class HidEndpointPreferenceStore
 {
-    private const string FileName = "hid-endpoints.json";
+    internal const string FileName = "hid-endpoints.json";
     private static readonly object Sync = new();
+    private static readonly JsonSerializerOptions JsonOptions = new() { AllowDuplicateProperties = false };
     private static Dictionary<string, string>? _entries;
 
     internal static string? Get(string family, ushort vid, ushort pid)
@@ -24,11 +27,12 @@ internal static class HidEndpointPreferenceStore
         }
     }
 
+    internal static bool IsCollection(string? value) => value is { Length: 11 } &&
+        System.Text.RegularExpressions.Regex.IsMatch(value, @"^MI_[0-9A-F]{2}&COL[0-9A-F]{2}$");
+
     internal static void Remember(string family, ushort vid, ushort pid, string collection)
     {
-        if (string.IsNullOrWhiteSpace(collection)) return;
-        if (!System.Text.RegularExpressions.Regex.IsMatch(collection,
-            @"^MI_[0-9A-F]{2}&COL[0-9A-F]{2}$")) return;
+        if (!IsCollection(collection)) return;
         lock (Sync)
         {
             EnsureLoaded();
@@ -38,11 +42,7 @@ internal static class HidEndpointPreferenceStore
             _entries[key] = collection;
             try
             {
-                string path = Path.Combine(ApplicationRuntime.UserDataDirectory, FileName);
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                string temporary = path + ".tmp";
-                File.WriteAllText(temporary, JsonSerializer.Serialize(_entries));
-                File.Move(temporary, path, true);
+                Persist(ApplicationRuntime.UserDataDirectory, key, collection);
             }
             catch (Exception ex)
             {
@@ -51,18 +51,45 @@ internal static class HidEndpointPreferenceStore
         }
     }
 
-    private static string Key(string family, ushort vid, ushort pid) =>
+    private static void Persist(string directory, string key, string collection)
+    {
+        if (InstallationGate.MonitorOnly) return;
+        using var gate = InstallationGate.SerializeWrites();
+        using var pin = ProfileFile.PinDirectory(directory);
+        string path = Path.Combine(directory, FileName);
+        // Merge under the same cross-process gate used by settings and history.
+        var latest = Read(path, out var revision);
+        _entries = latest;
+        if (latest.TryGetValue(key, out string? existing) && existing == collection) return;
+        latest[key] = collection;
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(latest);
+        if (bytes.Length > ProfileFile.MaxBytes) return;
+        ProfileFile.Publish(path, bytes, revision, () =>
+        {
+            if (!BetaDiagnostics.CheckTransitionRecord(directory))
+                throw new IOException("Capture record requires recovery");
+        });
+    }
+
+    internal static string Key(string family, ushort vid, ushort pid) =>
         $"{family}|{vid:X4}:{pid:X4}";
+
+    private static Dictionary<string, string> Read(string path, out FileRevision? revision)
+    {
+        revision = null;
+        if (InstallationGate.IsMissing(path)) return new(StringComparer.Ordinal);
+        return JsonSerializer.Deserialize<Dictionary<string, string>>(ProfileFile.Read(path, out revision), JsonOptions)
+            ?? throw new InvalidDataException("Invalid HID preferences.");
+    }
 
     private static void EnsureLoaded()
     {
         if (_entries != null) return;
         try
         {
-            string path = Path.Combine(ApplicationRuntime.UserDataDirectory, FileName);
-            _entries = File.Exists(path)
-                ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path))
-                : null;
+            string directory = ApplicationRuntime.UserDataDirectory;
+            using var pin = ProfileFile.PinDirectory(directory);
+            _entries = Read(Path.Combine(directory, FileName), out _);
         }
         catch (Exception ex)
         {

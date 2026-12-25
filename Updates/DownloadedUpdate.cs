@@ -10,4 +10,8 @@ internal sealed record DownloadedUpdate(
     long SizeBytes,
     DateTimeOffset DownloadedAtUtc,
     bool InstallationDeferred,
-    DateTimeOffset? NextReminderAtUtc);
+    DateTimeOffset? NextReminderAtUtc)
+{
+    internal bool Matches(AvailableRelease release) =>
+        Tag == release.Tag && Sha256 == release.Sha256 && SizeBytes == release.SizeBytes;
+}

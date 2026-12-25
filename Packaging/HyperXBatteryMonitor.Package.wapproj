@@ -24,6 +24,9 @@
 
   <ItemGroup>
     <AppxManifest Include="Package.appxmanifest" />
+    <Content Include="$(HBMTrustRecord)" Condition="'$(HBMTrustRecord)' != ''">
+      <Link>HBM-Trust.txt</Link>
+    </Content>
     <Content Include="..\Assets\Packaging\Square44x44Logo.png">
       <Link>Assets\Square44x44Logo.png</Link>
     </Content>

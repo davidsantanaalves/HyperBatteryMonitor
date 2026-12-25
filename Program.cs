@@ -27,26 +27,61 @@ internal static class Program
             return 2;
         }
 
-        SettingsManager settingsManager = new();
+        bool reset = HasArgument(args, ResetUserDataArgument);
+        bool migrate = HasArgument(args, MigrateUserDataArgument);
+        if (reset && migrate) return 2;
+        bool maintenance = reset || migrate;
+        bool starting = false;
+        while (true)
+        {
+            try
+            {
+                if (maintenance && WindowsPackageDetector.IsPackaged()) return 2;
+                if (maintenance) InstallationGate.VerifyMaintenanceUser();
+                using var gate = InstallationGate.Enter(ApplicationRuntime.UserDataDirectory, monitoring: !maintenance);
+                SettingsManager settingsManager = new();
+                if (maintenance) return RunUserDataMaintenance(settingsManager, reset);
+                starting = true;
+                return StartApplication(settingsManager, gate);
+            }
+            catch (InstallationGate.Blocked ex)
+            {
+                if (maintenance)
+                {
+                    Debug.WriteLine($"Maintenance blocked (0x{ex.HResult:X8})");
+                    return 9;
+                }
+                var language = Localization.DetectLanguage(System.Globalization.CultureInfo.CurrentUICulture);
+                if (!Environment.UserInteractive || MessageBox.Show(
+                    Localization.Get("StartupVerificationFailed", language), "Hyper Battery Monitor",
+                    starting ? MessageBoxButtons.OK : MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry)
+                    return 9;
+            }
+        }
+    }
 
-        if (HasArgument(args, ResetUserDataArgument))
-            return RunUserDataMaintenance(settingsManager, reset: true);
+    private static void CheckStartup() =>
+        InstallationGate.VerifyMonitoring(ApplicationRuntime.UserDataDirectory);
 
-        if (HasArgument(args, MigrateUserDataArgument))
-            return RunUserDataMaintenance(settingsManager, reset: false);
+    private static int StartApplication(SettingsManager settingsManager, InstallationGate gate)
+    {
+        using var peer = InstallationGate.RegisterStartup();
 
+        AppSettings preferences;
+        BatteryHistoryData history;
         try
         {
-            settingsManager.MigrateLegacyUserData();
-            new StartupManager().MigrateLegacyRegistration();
+            if (!InstallationGate.MonitorOnly) settingsManager.MigrateLegacyUserData(startup: true);
+            CheckStartup();
+            preferences = settingsManager.LoadForStartup();
+            CheckStartup();
+            history = settingsManager.LoadBatteryHistory();
+            if (!InstallationGate.MonitorOnly) new StartupManager().MigrateLegacyRegistration(startup: true);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not InstallationGate.Blocked)
         {
-            // The installer invokes explicit user-data maintenance and stops previous-
-            // folder cleanup on data migration failure. A direct/MSIX launch
-            // preserves legacy data and continues if automatic migration fails.
-            Debug.WriteLine(
-                $"Could not migrate legacy Hyper Battery Monitor state: {ex.Message}");
+            Debug.WriteLine($"Automatic migration failed: {ex.GetType().Name}");
+            throw new InstallationGate.Blocked("User data requires recovery");
         }
 
         using Mutex applicationMutex = new(
@@ -58,13 +93,16 @@ internal static class Program
         // Optional diagnostics are available on Stable and Beta; refusal never blocks app usage.
         // A negative consent version records an explicit opt-out; zero means
         // the user has not yet made a decision for the current consent text.
-        AppSettings preferences = settingsManager.Load();
-        if (preferences.BetaDiagnosticsConsentVersion != BetaDiagnostics.ConsentVersion &&
+        CheckStartup();
+        bool initializeTheme = !preferences.ThemeConfigured;
+        preferences.ThemeConfigured = true;
+        if (!InstallationGate.MonitorOnly && preferences.BetaDiagnosticsConsentVersion != BetaDiagnostics.ConsentVersion &&
             preferences.BetaDiagnosticsConsentVersion != -BetaDiagnostics.ConsentVersion)
         {
             using BetaConsentDialog consent = new(preferences.Language, preferences.Theme);
             preferences.BetaDiagnosticsConsentVersion = consent.ShowDialog() == DialogResult.OK
                 ? BetaDiagnostics.ConsentVersion : -BetaDiagnostics.ConsentVersion;
+            CheckStartup();
             try
             {
                 settingsManager.Save(preferences);
@@ -80,17 +118,27 @@ internal static class Program
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
-
-        if (preferences.BetaDiagnosticsConsentVersion == BetaDiagnostics.ConsentVersion)
+        else if (initializeTheme && !InstallationGate.MonitorOnly)
         {
-            BetaDiagnostics.Start();
-            BetaDiagnostics.Write("Application.Started", new
+            try { settingsManager.Save(preferences); }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
             {
-                Version = AppReleaseInfo.SemanticVersion,
-                Windows = Environment.OSVersion.VersionString,
-                Runtime = Environment.Version.ToString(),
-                Architecture = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString()
-            });
+                throw new InstallationGate.Blocked("Profile changed during startup");
+            }
+        }
+
+        if (settingsManager.HasCurrentConsent(preferences))
+        {
+            CheckStartup();
+            BetaDiagnostics.Start();
+            if (BetaDiagnostics.IsDetailedCaptureActive)
+                BetaDiagnostics.Write("Application.Started", new
+                {
+                    Version = AppReleaseInfo.SemanticVersion,
+                    Windows = Environment.OSVersion.VersionString,
+                    Runtime = Environment.Version.ToString(),
+                    Architecture = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString()
+                });
         }
 
         // Register once even when diagnostics is initially declined, so
@@ -103,8 +151,11 @@ internal static class Program
 
         try
         {
-            UpdateNotificationService.RegisterActivation();
-            Application.Run(new HyperXBatteryMonitorApplicationContext());
+            CheckStartup();
+            if (!InstallationGate.MonitorOnly) UpdateNotificationService.RegisterActivation();
+            using var context = new HyperXBatteryMonitorApplicationContext(settingsManager, preferences, history);
+            gate.Release(); // Normal monitoring remains multi-instance.
+            Application.Run(context);
         }
         finally
         {
@@ -126,10 +177,9 @@ internal static class Program
             else
                 settingsManager.MigrateLegacyUserData();
         }
+        catch (InstallationGate.Blocked) { return 9; }
         catch (Exception ex)
         {
-            // WinExe has no visible console. Preserve the actual failure outside
-            // the profile directories that a clean installation removes.
             WriteMaintenanceLog($"{operation} failed", ex);
             return 1;
         }
@@ -150,6 +200,7 @@ internal static class Program
         {
             new StartupManager().MigrateLegacyRegistration();
         }
+        catch (InstallationGate.Blocked) { return 9; }
         catch (Exception ex)
         {
             WriteMaintenanceLog("Windows startup registration migration failed; " +
@@ -161,31 +212,24 @@ internal static class Program
 
     private static void WriteMaintenanceLog(string message, Exception? exception)
     {
-        Debug.WriteLine($"{message}: {exception}");
-
         try
         {
-            // Do not log inside the folders removed by --reset-user-data.
-            string logPath = Path.Combine(
-                Path.GetTempPath(), "HBM-Maintenance.log");
-
-            // A maintenance operation runs only at install/update time. Keep
-            // repeated failures from making an indefinitely growing log.
-            if (File.Exists(logPath) &&
-                new FileInfo(logPath).Length > 1024 * 1024)
-            {
-                File.Delete(logPath);
-            }
-
-            File.AppendAllText(logPath,
-                $"[{DateTimeOffset.Now:O}] {message}{Environment.NewLine}" +
-                (exception is null ? string.Empty : $"{exception}{Environment.NewLine}") +
-                Environment.NewLine);
+            // Maintenance runs outside diagnostic consent. Never include exception text or paths.
+            if (exception != null) message += $" ({exception.GetType().Name}, 0x{exception.HResult:X8})";
+            Debug.WriteLine(message);
+            string temp = Path.TrimEndingDirectorySeparator(Path.GetTempPath());
+            using var directory = ProfileFile.PinDirectory(temp);
+            string path = Path.Combine(temp, "HBM-Maintenance.log");
+            using var log = ProfileFile.OpenPrivateLog(path, append: true);
+            if (log.Length > 1024 * 1024) log.SetLength(0);
+            log.Position = log.Length;
+            using var writer = new StreamWriter(log);
+            writer.WriteLine($"[{DateTimeOffset.Now:O}] {message}");
         }
         catch (Exception logFailure)
         {
             // Diagnostics must never change the maintenance exit code.
-            Debug.WriteLine($"Could not write maintenance log: {logFailure}");
+            Debug.WriteLine($"Could not write maintenance log: 0x{logFailure.HResult:X8}");
         }
     }
 

@@ -11,6 +11,7 @@ public sealed partial class SettingsForm
 {
     private static readonly int[] AutoPowerOffMinutes = { 0, 10, 20, 30 };
     private IHyperXDevice? _autoPowerOffIdentity;
+    private int? _autoPowerOffGeneration;
     private string? _autoPowerOffModel;
     private int? _autoPowerOffCurrent;
     private int? _autoPowerOffPending;
@@ -37,6 +38,7 @@ public sealed partial class SettingsForm
     {
         CancelAutoPowerOffRead();
         _autoPowerOffIdentity = null;
+        _autoPowerOffGeneration = null;
         _autoPowerOffModel = null;
         _autoPowerOffCurrent = null;
         _autoPowerOffPending = null;
@@ -63,10 +65,12 @@ public sealed partial class SettingsForm
              (_activeDeviceSettingsDialog is null || _activeDeviceSettingsDialog.IsDisposed))) return;
 
         if (!ReferenceEquals(_device, _autoPowerOffIdentity) ||
+            _device?.SessionGeneration != _autoPowerOffGeneration ||
             !string.Equals(_pendingSelectedDevice, _autoPowerOffModel, StringComparison.Ordinal))
         {
             InvalidateAutoPowerOffForDeviceChange();
             _autoPowerOffIdentity = _device;
+            _autoPowerOffGeneration = _device?.SessionGeneration;
             _autoPowerOffModel = _pendingSelectedDevice;
         }
 
@@ -134,14 +138,14 @@ public sealed partial class SettingsForm
             RefreshAutoPowerOffPresentation();
             int? actual = await control.QueryAutoPowerOffAsync(cts.Token);
             if (cts.IsCancellationRequested || IsDisposed || Disposing ||
-                !ReferenceEquals(identity, _device) ||
+                !ReferenceEquals(identity, _device) || identity.SessionGeneration != _autoPowerOffGeneration ||
                 !ReferenceEquals(cts, _autoPowerOffReadCts)) return;
             _autoPowerOffCurrent = actual;
             if (!_autoPowerOffDirty) _autoPowerOffPending = actual;
             PublishAutoPowerOffSnapshot(identity, actual);
         }
         catch (OperationCanceledException) { }
-        catch (Exception) { _autoPowerOffCurrent = null; }
+        catch (Exception) { if (ReferenceEquals(cts, _autoPowerOffReadCts)) _autoPowerOffCurrent = null; }
         finally
         {
             if (ReferenceEquals(cts, _autoPowerOffReadCts))
@@ -167,19 +171,22 @@ public sealed partial class SettingsForm
         if (!_autoPowerOffDirty) return true;
         if (_autoPowerOffPending is not int desired ||
             _device is not IAutoPowerOffDevice control ||
-            !control.SupportsAutoPowerOff || _device.Battery is < 0 or > 100)
+            !ReferenceEquals(_device, _autoPowerOffIdentity) || _device.SessionGeneration != _autoPowerOffGeneration ||
+            !control.SupportsAutoPowerOff || !_device.IsConnected || _device.Battery is < 0 or > 100)
         {
             ShowAutoPowerOffError();
             return false;
         }
 
         IHyperXDevice identity = _device;
+        int generation = identity.SessionGeneration;
         _autoPowerOffApplying = true;
         try
         {
             RefreshAutoPowerOffPresentation();
             bool success = await control.SetAutoPowerOffAsync(desired);
-            if (!success || !ReferenceEquals(identity, _device) || IsDisposed)
+            if (!success || !ReferenceEquals(identity, _device) || generation != identity.SessionGeneration ||
+                IsDisposed || Disposing)
             {
                 ShowAutoPowerOffError();
                 return false;

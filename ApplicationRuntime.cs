@@ -50,12 +50,13 @@ internal static class ApplicationRuntime
     }
 
     internal static string UserDataDirectory => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), UserDataDirectoryName);
+
+    internal static string UserDataDirectoryName =>
 #if DEBUG
-        IsTestMode ? TestUserDataDirectoryName : NormalUserDataDirectoryName);
-#else
-        NormalUserDataDirectoryName);
+        IsTestMode ? TestUserDataDirectoryName :
 #endif
+        NormalUserDataDirectoryName;
 
     internal static string MutexName => IsTestMode
         ? "HyperBatteryMonitor_Test_8D7E0A6C9D5B4F0B9C3E5F5E9C2A1B71"

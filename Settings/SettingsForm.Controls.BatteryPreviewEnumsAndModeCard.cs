@@ -16,7 +16,6 @@ public sealed partial class SettingsForm : Form
     {
         Normal,
         Charging,
-        Glow,
         Level,
         Solid
     }

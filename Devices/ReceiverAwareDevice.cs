@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using HyperXBatteryTray.Settings;
 using HyperXBatteryTray.Hid;
 
 namespace HyperXBatteryTray.Devices;
@@ -9,7 +10,7 @@ namespace HyperXBatteryTray.Devices;
 /// endpoint is active at a time. Previously successful collections are tried
 /// first, but are never trusted without a fresh response after reconnection.
 /// </summary>
-internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice, IBetaBatteryNotificationDevice, IAutoPowerOffDevice, IMicrophoneMuteStateInvalidationSource, IListenOnlyHidDevice
+internal sealed class ReceiverAwareDevice : IHyperXDevice, IBetaBatteryNotificationDevice, IAutoPowerOffDevice, IMicrophoneMuteStateInvalidationSource, IListenOnlyHidDevice
 {
     private const ushort SharedTioReceiverPid = 0x01BF;
     private readonly string _modelName;
@@ -21,8 +22,10 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
     private IHyperXDevice? _active;
     private int _activeIndex = -1;
     private volatile bool _verified;
-    private bool _disposed;
+    private volatile bool _disposed;
     private int _generation;
+    public int SessionGeneration => Volatile.Read(ref _generation);
+    private readonly bool _explicitListenOnly;
     private bool _listenOnlyRequested;
 
     private sealed record ReceiverCandidate(
@@ -30,12 +33,14 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
         HidConnection.EndpointCandidate Endpoint,
         bool IsDedicated);
 
-    public ReceiverAwareDevice(string modelName, IReadOnlyList<HyperXDeviceRegistration> candidates)
+    public ReceiverAwareDevice(string modelName, IReadOnlyList<HyperXDeviceRegistration> candidates,
+        DeviceMonitoringMode explicitMode = DeviceMonitoringMode.Polling)
     {
         if (candidates.Count == 0)
             throw new ArgumentException("At least one receiver registration is required.", nameof(candidates));
         _modelName = modelName;
         _registrations = candidates;
+        _explicitListenOnly = explicitMode == DeviceMonitoringMode.ListenOnly;
         _requiresVerifiedMicrophone = candidates.Any(r =>
             r.Definition.VendorId == 0x03F0 && r.Definition.ProductId == 0x0A8E);
     }
@@ -43,8 +48,8 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
     public string Name => _modelName;
     public ushort VendorId => Volatile.Read(ref _active)?.VendorId ?? _registrations[0].Definition.VendorId;
     public ushort ProductId => Volatile.Read(ref _active)?.ProductId ?? _registrations[0].Definition.ProductId;
-    public bool IsConnected => Volatile.Read(ref _active)?.IsConnected == true;
-    public int Battery => Volatile.Read(ref _active)?.Battery ?? -1;
+    public bool IsConnected => _verified && Volatile.Read(ref _active)?.IsConnected == true;
+    public int Battery => _verified || IsListening ? Volatile.Read(ref _active)?.Battery ?? -1 : -1;
     public bool IsCharging => Volatile.Read(ref _active)?.IsCharging == true;
     public bool IsMicrophoneMuted => Volatile.Read(ref _active)?.IsMicrophoneMuted == true;
     public bool IsMicrophoneMuteStateKnown => Volatile.Read(ref _active)?.IsMicrophoneMuteStateKnown == true;
@@ -64,35 +69,38 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
         }
     }
 
-    public bool SupportsAutoPowerOff => _verified &&
-        Volatile.Read(ref _active) is IAutoPowerOffDevice { SupportsAutoPowerOff: true };
+    private IHyperXDevice? Verified(int generation)
+    {
+        IHyperXDevice? active = Volatile.Read(ref _active);
+        return _verified && generation == SessionGeneration && active?.IsConnected == true &&
+            ReferenceEquals(active, Volatile.Read(ref _active)) ? active : null;
+    }
+
+    public bool SupportsAutoPowerOff =>
+        Verified(SessionGeneration) is IAutoPowerOffDevice { SupportsAutoPowerOff: true };
 
     public async Task<int?> QueryAutoPowerOffAsync(CancellationToken cancellationToken = default)
     {
-        if (!_verified || Volatile.Read(ref _active) is not IAutoPowerOffDevice control ||
-            !control.SupportsAutoPowerOff)
+        int generation = SessionGeneration;
+        if (Verified(generation) is not IAutoPowerOffDevice { SupportsAutoPowerOff: true } control)
             return null;
-        IHyperXDevice? selected = Volatile.Read(ref _active);
-        int? result = await control.QueryAutoPowerOffAsync(cancellationToken).ConfigureAwait(false);
-        return _verified && ReferenceEquals(selected, Volatile.Read(ref _active)) ? result : null;
+        int? value = await control.QueryAutoPowerOffAsync(cancellationToken).ConfigureAwait(false);
+        return ReferenceEquals(control, Verified(generation)) ? value : null;
     }
 
     public async Task<bool> SetAutoPowerOffAsync(int minutes, CancellationToken cancellationToken = default)
     {
-        if (!_verified || Volatile.Read(ref _active) is not IAutoPowerOffDevice control ||
-            !control.SupportsAutoPowerOff)
-            return false;
-        IHyperXDevice? selected = Volatile.Read(ref _active);
-        bool confirmed = await control.SetAutoPowerOffAsync(minutes, cancellationToken)
-            .ConfigureAwait(false);
-        return confirmed && _verified && ReferenceEquals(selected, Volatile.Read(ref _active));
+        int generation = SessionGeneration;
+        return Verified(generation) is IAutoPowerOffDevice { SupportsAutoPowerOff: true } control &&
+            await control.SetAutoPowerOffAsync(minutes, cancellationToken).ConfigureAwait(false) &&
+            ReferenceEquals(control, Verified(generation));
     }
 
     public bool SupportsUnsolicitedBatteryNotifications => _verified &&
         Volatile.Read(ref _active) is IBetaBatteryNotificationDevice notifications &&
         notifications.SupportsUnsolicitedBatteryNotifications;
 
-    public bool IsListening => _verified &&
+    public bool IsListening => (_verified || _available.Count == 1) &&
         Volatile.Read(ref _active) is IListenOnlyHidDevice { IsListening: true };
     public event EventHandler? HidReaderStopped;
     public void EnableListenOnlyMonitoring() => _listenOnlyRequested = true;
@@ -105,14 +113,21 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
     public event EventHandler<bool>? MicrophoneMuteChanged;
     public event EventHandler? MicrophoneMuteStateInvalidated;
 
-    public bool Connect()
+    public bool Connect() => Connect(null);
+
+    internal bool Connect(IReadOnlyList<string>? snapshot)
     {
         lock (_lifetimeLock)
         {
             if (_disposed) return false;
-            if (_active?.IsConnected == true) return true;
+            if (_active?.IsConnected == true || IsListening) return true;
             ResetSession();
-            _available = GetCandidates();
+            try { _available = GetCandidates(snapshot ?? HidConnection.EnumerateDevicePaths()); }
+            catch (InvalidOperationException ex)
+            {
+                Debug.WriteLine(ex.Message);
+                return false;
+            }
 
             for (int i = 0; i < _available.Count; ++i)
             {
@@ -122,14 +137,14 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
         }
     }
 
-    private IReadOnlyList<ReceiverCandidate> GetCandidates()
+    private IReadOnlyList<ReceiverCandidate> GetCandidates(IReadOnlyList<string> snapshot)
     {
         List<ReceiverCandidate> candidates = new();
         foreach (HyperXDeviceRegistration registration in _registrations)
         {
             HyperXDeviceDefinition definition = registration.Definition;
             foreach (HidConnection.EndpointCandidate endpoint in
-                HidConnection.EnumerateControlEndpoints(definition))
+                HidConnection.EnumerateControlEndpoints(definition, snapshot))
             {
                 bool isDedicated = definition.ProductId != SharedTioReceiverPid;
                 candidates.Add(new ReceiverCandidate(registration, endpoint, isDedicated));
@@ -157,14 +172,15 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
         try
         {
             device = candidate.Registration.Factory();
-            if (_listenOnlyRequested && device is IListenOnlyHidDevice passive &&
-                device is IBetaBatteryNotificationDevice { SupportsUnsolicitedBatteryNotifications: true })
+            if (device is IListenOnlyHidDevice passive)
             {
-                passive.EnableListenOnlyMonitoring();
+                // The family default covers only the original Cloud III. 0FCC needs opt-in.
+                if (_listenOnlyRequested && candidate.IsDedicated && _available.Count(c => c.IsDedicated) == 1 &&
+                    (device.ProductId != 0x0FCC || _explicitListenOnly) &&
+                    device is IBetaBatteryNotificationDevice { SupportsUnsolicitedBatteryNotifications: true })
+                    passive.EnableListenOnlyMonitoring();
                 passive.HidReaderStopped += Active_HidReaderStopped;
             }
-            // A driver that does not support explicit endpoints retains its
-            // legacy exact-match behavior; such registrations have a single path.
             if (device is ISelectableHidEndpoint selectable)
                 selectable.SelectHidEndpoint(candidate.Endpoint.Path);
             if (!device.Connect())
@@ -174,6 +190,12 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
             }
             _activeIndex = index;
             Volatile.Write(ref _active, device);
+            if (IsListening)
+            {
+                // A sole reader can receive the first valid RF sample after the initial timeout.
+                device.BatteryChanged += Active_BatteryChanged;
+                ((IEventDrivenHidDevice)device).PhysicalConnectionChanged += Active_PhysicalConnectionChanged;
+            }
             return true;
         }
         catch (Exception ex)
@@ -192,31 +214,29 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
     /// </summary>
     public async Task<int?> QueryBatteryAsync(CancellationToken cancellationToken = default)
     {
+        int generation = SessionGeneration;
         await _batteryQueryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            int generation;
-            lock (_lifetimeLock) generation = _generation;
             int? firstVerifiedDedicated = null;
 
             while (!cancellationToken.IsCancellationRequested)
             {
                 IHyperXDevice? active;
                 int index;
-                bool wasVerified;
                 lock (_lifetimeLock)
                 {
                     if (_disposed || generation != _generation) return null;
                     active = _active;
                     index = _activeIndex;
-                    wasVerified = _verified;
                 }
 
                 if (active == null || index < 0) break;
                 int? result;
                 try
                 {
-                    result = await active.QueryBatteryAsync(cancellationToken).ConfigureAwait(false);
+                    result = !_verified && IsListening && active.Battery is >= 0 and <= 100
+                        ? active.Battery : await active.QueryBatteryAsync(cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -231,63 +251,37 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
                 cancellationToken.ThrowIfCancellationRequested();
                 lock (_lifetimeLock)
                 {
-                    if (_disposed || generation != _generation ||
-                        !ReferenceEquals(active, _active)) return null;
-                }
-
-                if (wasVerified) return result is >= 0 and <= 100 ? result : null;
-
-                bool valid = result is >= 0 and <= 100;
-                ReceiverCandidate candidate = _available[index];
-                bool anotherDedicated = _available.Skip(index + 1).Any(c => c.IsDedicated);
-
-                if (valid && candidate.IsDedicated && anotherDedicated)
-                {
-                    // One responsive dedicated receiver is not enough to
-                    // select among multiple physical dedicated candidates.
-                    if (firstVerifiedDedicated.HasValue)
-                    {
-                        Debug.WriteLine($"Ambiguous responsive receivers for '{_modelName}'.");
-                        lock (_lifetimeLock) ReleaseActive();
+                    if (_disposed || generation != _generation || !ReferenceEquals(active, _active))
                         return null;
-                    }
-                    firstVerifiedDedicated = index;
-                }
-                else if (valid)
-                {
-                    if (firstVerifiedDedicated.HasValue &&
-                        firstVerifiedDedicated.Value != index && candidate.IsDedicated)
+                    if (!_verified && IsListening && active.Battery is >= 0 and <= 100)
+                        result = active.Battery;
+                    if (_verified)
+                        return result is >= 0 and <= 100 ? result : null;
+
+                    bool anotherDedicated = index + 1 < _available.Count && _available[index + 1].IsDedicated;
+                    if (result is >= 0 and <= 100)
                     {
-                        Debug.WriteLine($"Ambiguous responsive receivers for '{_modelName}'.");
-                        lock (_lifetimeLock) ReleaseActive();
-                        return null;
-                    }
-                    if (!firstVerifiedDedicated.HasValue)
-                    {
-                        lock (_lifetimeLock)
+                        if (firstVerifiedDedicated.HasValue)
                         {
-                            if (generation != _generation) return null;
-                            Confirm(index);
+                            Debug.WriteLine($"Ambiguous responsive receivers for '{_modelName}'.");
+                            ReleaseActive();
+                            return null;
                         }
-                        return result;
+                        if (!anotherDedicated)
+                        {
+                            Confirm(index);
+                            return result;
+                        }
+                        firstVerifiedDedicated = index;
                     }
-                }
 
-                // If a dedicated receiver has responded, TIO may belong to an
-                // unrelated headset; stop after the other dedicated candidates.
-                if (firstVerifiedDedicated.HasValue && !anotherDedicated)
-                    break;
-
-                bool moved = false;
-                lock (_lifetimeLock)
-                {
-                    if (generation != _generation) return null;
-                    for (int next = index + 1; next < _available.Count; ++next)
-                    {
-                        if (Activate(next)) { moved = true; break; }
-                    }
+                    int next = index + 1;
+                    while (next < _available.Count &&
+                        (!firstVerifiedDedicated.HasValue || _available[next].IsDedicated) &&
+                        !Activate(next)) ++next;
+                    if (next >= _available.Count || (firstVerifiedDedicated.HasValue && !_available[next].IsDedicated))
+                        break;
                 }
-                if (!moved) break;
             }
 
             if (firstVerifiedDedicated.HasValue && !cancellationToken.IsCancellationRequested)
@@ -324,10 +318,13 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
     private void Confirm(int index)
     {
         if (_verified || _active == null) return;
+        if (!IsListening)
+        {
+            if (_active is IEventDrivenHidDevice events)
+                events.PhysicalConnectionChanged += Active_PhysicalConnectionChanged;
+            _active.BatteryChanged += Active_BatteryChanged;
+        }
         _verified = true;
-        if (_active is IEventDrivenHidDevice events)
-            events.PhysicalConnectionChanged += Active_PhysicalConnectionChanged;
-        _active.BatteryChanged += Active_BatteryChanged;
         _active.ChargingChanged += Active_ChargingChanged;
         _active.MicrophoneMuteChanged += Active_MicrophoneMuteChanged;
         if (_active is IMicrophoneMuteStateInvalidationSource mute)
@@ -339,24 +336,33 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
                 c.Registration.Definition.ProductId, c.Endpoint.Collection);
     }
 
-    public Task<bool?> QueryChargeStatusAsync(CancellationToken cancellationToken = default) =>
-        _verified ? Volatile.Read(ref _active)?.QueryChargeStatusAsync(cancellationToken)
-            ?? Task.FromResult<bool?>(null) : Task.FromResult<bool?>(null);
+    public async Task<bool?> QueryChargeStatusAsync(CancellationToken cancellationToken = default)
+    {
+        int generation = SessionGeneration;
+        if (Verified(generation) is not { } active) return null;
+        bool? value = await active.QueryChargeStatusAsync(cancellationToken).ConfigureAwait(false);
+        return ReferenceEquals(active, Verified(generation)) ? value : null;
+    }
 
-    public Task<bool?> QueryMicrophoneMuteStatusAsync(CancellationToken cancellationToken = default) =>
-        _verified ? Volatile.Read(ref _active)?.QueryMicrophoneMuteStatusAsync(cancellationToken)
-            ?? Task.FromResult<bool?>(null) : Task.FromResult<bool?>(null);
+    public async Task<bool?> QueryMicrophoneMuteStatusAsync(CancellationToken cancellationToken = default)
+    {
+        int generation = SessionGeneration;
+        if (Verified(generation) is not { } active) return null;
+        bool? value = await active.QueryMicrophoneMuteStatusAsync(cancellationToken).ConfigureAwait(false);
+        return ReferenceEquals(active, Verified(generation)) ? value : null;
+    }
 
     private void Active_HidReaderStopped(object? sender, EventArgs e)
     {
-        if (ReferenceEquals(sender, Volatile.Read(ref _active)))
+        if ((_verified || _available.Count == 1) && ReferenceEquals(sender, Volatile.Read(ref _active)))
             HidReaderStopped?.Invoke(this, e);
     }
 
     private void Active_PhysicalConnectionChanged(object? sender, bool connected)
     {
-        if (ReferenceEquals(sender, Volatile.Read(ref _active)))
-            PhysicalConnectionChanged?.Invoke(this, connected);
+        if (!ReferenceEquals(sender, Volatile.Read(ref _active))) return;
+        if (!connected) Interlocked.Increment(ref _generation);
+        PhysicalConnectionChanged?.Invoke(this, connected);
     }
 
     private void Active_BatteryChanged(object? sender, int battery)
@@ -401,7 +407,8 @@ internal sealed class ReceiverAwareDevice : IHyperXDevice, IEventDrivenHidDevice
 
     private void ResetSession()
     {
-        ++_generation;
+        _verified = false;
+        Interlocked.Increment(ref _generation);
         ReleaseActive();
         _available = Array.Empty<ReceiverCandidate>();
     }

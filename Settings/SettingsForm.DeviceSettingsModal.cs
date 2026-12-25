@@ -76,13 +76,19 @@ public sealed partial class SettingsForm
 
         async Task<bool> SaveAsync(DeviceMonitoringMode chosen)
         {
+            if (InstallationGate.MonitorOnly)
+            {
+                MessageBox.Show(_activeDeviceSettingsDialog ?? (Form)this, L("CaptureReadOnly"),
+                    Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
             // Do not save *either* modal setting if the headset rejects the
             // requested auto-power-off value. A failed HID confirmation keeps
             // the modal open so the user can retry or cancel.
             if (!await CommitAutoPowerOffAsync())
                 return false;
 
-            if (!eligible) chosen = DeviceMonitoringMode.Polling;
+            if (!eligible) return true; // Polling is implicit for models without a selectable mode.
             Dictionary<string, DeviceMonitoringMode> before = new(
                 _settings.DeviceMonitoringModes ?? new Dictionary<string, DeviceMonitoringMode>(),
                 StringComparer.OrdinalIgnoreCase);
@@ -99,7 +105,8 @@ public sealed partial class SettingsForm
                 // main Settings OK/Apply buttons and any unrelated pending changes.
                 new SettingsManager().Save(_settings);
                 _pendingDeviceMonitoringModes[model] = chosen;
-                modeChanged = previousEffective != chosen;
+                modeChanged = previousEffective != chosen ||
+                    (!before.ContainsKey(model) && chosen == DeviceMonitoringMode.ListenOnly);
                 return true;
             }
             catch (Exception ex)

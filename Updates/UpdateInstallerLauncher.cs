@@ -28,20 +28,23 @@ internal static class UpdateInstallerLauncher
             return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($value))
         }
         $installer = Decode('INSTALLER_B64')
-        $application = Decode('APPLICATION_B64')
-        $resultFile = Decode('RESULT_B64')
-        $readyFile = Decode('READY_B64')
+        $receipt = Decode('RECEIPT_B64')
+        $receiptHash = 'RECEIPT_HASH'
+        $checked = [long]'CHECKED_UTC'
+        $expires = [long]'EXPIRES_UTC'
         $expectedHash = 'EXPECTED_HASH'
         $expectedSize = [long]'EXPECTED_SIZE'
         $parentPid = [int]'PARENT_PID'
         $parentStartTicks = [long]'PARENT_TICKS'
         $mutexName = Decode('MUTEX_B64')
         $productionMutexName = Decode('PRODUCTION_MUTEX_B64')
-        $restartArgs = Decode('RESTART_ARGS_B64')
         $isTestInstall = 'TEST_INSTALL' -eq '1'
-        $outcome = 'failed'
         $stagingDirectory = $null
-        [IO.File]::WriteAllText($readyFile, 'ready')
+        [Console]::Out.WriteLine('ready')
+        # No handoff after a timed-out launcher returns control to the app.
+        $approval = [byte[]]::new(1)
+        $read = [Console]::OpenStandardInput().ReadAsync($approval, 0, 1)
+        if (-not $read.Wait(8000) -or $read.Result -ne 1 -or $approval[0] -ne 1) { exit 1 }
         try {
             $parent = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
             if ($null -ne $parent) {
@@ -106,9 +109,22 @@ internal static class UpdateInstallerLauncher
                     throw 'Windows TEMP resolves inside an HBM user-data directory.'
                 }
             }
-            $stagingDirectory = [IO.Path]::Combine(
-                $tempParent, [Guid]::NewGuid().ToString('N'))
-            [IO.Directory]::CreateDirectory($stagingDirectory) | Out-Null
+            $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $acl = [Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetOwner($user)
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $user, 'FullControl', 'ObjectInherit,ContainerInherit', 'None', 'Allow'))
+            $temp = [IO.Directory]::CreateDirectory($tempParent)
+            for ($item = $temp; $null -ne $item; $item = $item.Parent) {
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected staging link.' }
+            }
+            $stage = $temp.CreateSubdirectory([Guid]::NewGuid().ToString('N'), $acl)
+            if (($stage.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $stage.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $user.Value) {
+                throw 'Unverified staging directory.'
+            }
+            $stagingDirectory = $stage.FullName
             $stagedInstaller = [IO.Path]::Combine(
                 $stagingDirectory, [IO.Path]::GetFileName($installer))
             [IO.File]::Copy($installer, $stagedInstaller, $false)
@@ -117,56 +133,41 @@ internal static class UpdateInstallerLauncher
                 (($stagedFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
                 throw 'The temporary installer copy failed its size or file-type check.'
             }
-            $stagedHash = (Get-FileHash -LiteralPath $stagedInstaller -Algorithm SHA256 -ErrorAction Stop).Hash
-            if ($stagedHash -ine $expectedHash) {
-                throw 'The temporary installer copy failed its SHA-256 check.'
+            # Hold both exact files against writes and replacement through process creation.
+            $proof = [IO.File]::OpenRead($receipt)
+            try {
+                if ($proof.Length -gt 8192 -or (Get-FileHash -InputStream $proof -Algorithm SHA256).Hash -ine $receiptHash) {
+                    throw 'Update authorization changed.'
+                }
+                $pin = [IO.File]::OpenRead($stagedInstaller)
+                try {
+                    $stagedHash = (Get-FileHash -InputStream $pin -Algorithm SHA256).Hash
+                    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                    if ($pin.Length -ne $expectedSize -or $stagedHash -ine $expectedHash -or
+                        $now -lt $checked -or $now -ge $expires) {
+                        throw 'Installer changed or authorization expired.'
+                    }
+                    $setup = Start-Process -FilePath $stagedInstaller -ArgumentList '/MERGETASKS=!cleaninstall' -PassThru -ErrorAction Stop
+                } finally { $pin.Dispose() }
+            } finally { $proof.Dispose() }
+            if (-not $setup.WaitForExit(900000)) {
+                $stagingDirectory = $null
+                throw 'Setup exit could not be verified.'
             }
-            # Per-user installations do not require elevation. Inno Setup itself
-            # handles UAC when upgrading an existing all-users installation
-            # or when the user explicitly selects the all-users mode.
-            # Clean Installation remains opt-in, not silently enabled.
-            $setup = Start-Process -FilePath $stagedInstaller -ArgumentList '/MERGETASKS=!cleaninstall' -Wait -PassThru -ErrorAction Stop
             if ($setup.ExitCode -ne 0) {
                 throw ('Inno Setup returned exit code ' + $setup.ExitCode)
             }
-            $outcome = 'success'
-        } catch {
-            # A declined UAC prompt or cancelled installer must not delete the cache.
-            $outcome = 'failed'
         } finally {
-            # Setup is no longer running after Start-Process -Wait completes.
+            # Leave an unverified installation in its private staging folder.
             # If Windows still holds the file, leave it in %TEMP% for OS cleanup;
             # this must not mask the installation result or trigger another UAC.
             if ($null -ne $stagingDirectory) {
                 try {
-                    Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction Stop
+                    [IO.File]::Delete($stagedInstaller)
+                    [IO.Directory]::Delete($stagingDirectory)
                 } catch { }
             }
-            if ($outcome -eq 'success') {
-                try { Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue } catch { }
-            } else {
-                try { [IO.File]::WriteAllText($resultFile, $outcome) } catch { }
-            }
-            $sameParent = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
-            $parentStillRunning = ($null -ne $sameParent -and
-                $sameParent.StartTime.ToUniversalTime().Ticks -eq $parentStartTicks)
-            $anotherInstance = $false
-            try {
-                $remaining = [Threading.Mutex]::OpenExisting($mutexName)
-                $remaining.Dispose()
-                $anotherInstance = $true
-            } catch [Threading.WaitHandleCannotBeOpenedException] { }
-            if ($outcome -ne 'success' -and -not $parentStillRunning -and
-                -not $anotherInstance -and
-                (Test-Path -LiteralPath $application -PathType Leaf)) {
-                try {
-                    if ([string]::IsNullOrWhiteSpace($restartArgs)) {
-                        Start-Process -FilePath $application -ErrorAction Stop | Out-Null
-                    } else {
-                        Start-Process -FilePath $application -ArgumentList $restartArgs -ErrorAction Stop | Out-Null
-                    }
-                } catch { }
-            }
+            # No profile writes or relaunch after handoff, even on cancellation or partial installation.
         }
         """;
 
@@ -174,14 +175,16 @@ internal static class UpdateInstallerLauncher
     /// Starts a separate Windows process. Does not close HBM itself; the caller
     /// must invoke the application's normal ExitThread() only if this succeeds.
     /// </summary>
-    internal static async Task<bool> TryStartAsync(VerifiedInstaller installer)
+    internal static async Task<bool> TryStartAsync(VerifiedInstaller installer, Func<bool> stillConfirmed)
     {
         if (!ApplicationRuntime.CanInstallUpdates || WindowsPackageDetector.IsPackaged() ||
             !OperatingSystem.IsWindows() ||
             !Path.IsPathFullyQualified(installer.Path) ||
             !File.Exists(installer.Path) ||
             installer.Metadata.SizeBytes <= 0 ||
-            installer.Metadata.Sha256.Length != 64)
+            installer.Metadata.Sha256.Length != 64 || !installer.Metadata.Sha256.All(Uri.IsHexDigit) ||
+            installer.ReceiptHash.Length != 64 || !installer.ReceiptHash.All(Uri.IsHexDigit) ||
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= installer.Expires)
             return false;
 
         // Only a test-fed, previously verified installer stored in the isolated
@@ -197,10 +200,6 @@ internal static class UpdateInstallerLauncher
                 return false;
         }
 
-        string? application = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(application) || !File.Exists(application))
-            return false;
-
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         string powershell = Path.Combine(windows, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
         if (!File.Exists(powershell))
@@ -208,21 +207,18 @@ internal static class UpdateInstallerLauncher
 
         using Process current = Process.GetCurrentProcess();
         string statePath = Path.Combine(Path.GetDirectoryName(installer.Path)!, InstallResultName);
-        string readyPath = Path.Combine(Path.GetDirectoryName(installer.Path)!,
-            ".launcher-ready-" + Guid.NewGuid().ToString("N") + ".tmp");
         string command = Script
             .Replace("INSTALLER_B64", Encode(installer.Path), StringComparison.Ordinal)
-            .Replace("APPLICATION_B64", Encode(application), StringComparison.Ordinal)
-            .Replace("RESULT_B64", Encode(statePath), StringComparison.Ordinal)
-            .Replace("READY_B64", Encode(readyPath), StringComparison.Ordinal)
+            .Replace("RECEIPT_B64", Encode(installer.ReceiptPath), StringComparison.Ordinal)
+            .Replace("RECEIPT_HASH", installer.ReceiptHash, StringComparison.Ordinal)
+            .Replace("CHECKED_UTC", installer.Checked.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal)
+            .Replace("EXPIRES_UTC", installer.Expires.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal)
             .Replace("EXPECTED_HASH", installer.Metadata.Sha256, StringComparison.Ordinal)
             .Replace("EXPECTED_SIZE", installer.Metadata.SizeBytes.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal)
             .Replace("PARENT_PID", current.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal)
             .Replace("PARENT_TICKS", current.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal)
             .Replace("PRODUCTION_MUTEX_B64", Encode(ProductionApplicationMutexName), StringComparison.Ordinal)
             .Replace("MUTEX_B64", Encode(ApplicationRuntime.MutexName), StringComparison.Ordinal)
-            .Replace("RESTART_ARGS_B64", Encode(ApplicationRuntime.IsTestInstallationEnabled
-                ? "--test --allowinstall" : string.Empty), StringComparison.Ordinal)
             .Replace("TEST_INSTALL", ApplicationRuntime.IsTestInstallationEnabled ? "1" : "0",
                 StringComparison.Ordinal);
         // -EncodedCommand is UTF-16LE by contract, not UTF-8.
@@ -231,6 +227,8 @@ internal static class UpdateInstallerLauncher
         {
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
             // Don't pin the Updates folder while Setup tries to remove it.
             WorkingDirectory = Path.GetDirectoryName(powershell)!,
         };
@@ -246,30 +244,27 @@ internal static class UpdateInstallerLauncher
         {
             using Process? launcher = Process.Start(start);
             if (launcher is null) return false;
-            // Wait for confirmation that the PowerShell host actually initialized.
-            // Without this handshake, a blocked/crashed host would close HBM with
-            // no installer or recovery path ever launched.
-            for (int attempt = 0; attempt < 60; attempt++)
+            if (await launcher.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(6)) != "ready")
+                return false;
+
+            using var gate = InstallationGate.Enter(ApplicationRuntime.UserDataDirectory);
+            InstallationGate.VerifyMaintenanceUser();
+            if (!stillConfirmed()) return false;
+            // A still-eligible download after handoff means Setup did not complete. Successful
+            // installs retire this advisory marker with the obsolete download on next startup.
+            if (!File.Exists(statePath))
             {
-                if (File.Exists(readyPath)) return true;
-                if (launcher.HasExited) return false;
-                await Task.Delay(100);
+                using var marker = File.Open(statePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                marker.Write("failed"u8);
             }
-            try { if (!launcher.HasExited) launcher.Kill(); }
-            catch (InvalidOperationException) { }
-            catch (System.ComponentModel.Win32Exception) { }
-            return false;
+            launcher.StandardInput.BaseStream.WriteByte(1);
+            launcher.StandardInput.Close();
+            return true;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or
-            InvalidOperationException or IOException or UnauthorizedAccessException)
+            InvalidOperationException or IOException or UnauthorizedAccessException or TimeoutException)
         {
             return false;
-        }
-        finally
-        {
-            try { File.Delete(readyPath); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
         }
     }
 

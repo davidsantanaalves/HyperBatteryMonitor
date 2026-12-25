@@ -35,7 +35,6 @@ public sealed partial class SettingsForm : Form
     {
         BeginResponsivePage();
         AddPageHeader(_activePageLayout!, "battery_monitor", Glyph.Battery, "Battery", "BatteryMonitorDescription");
-        _batteryModeCards.Clear();
 
         RoundedPanel staticCard = CreateResponsiveCard(StaticBatteryCardLogicalHeight);
         AddResponsiveRow(staticCard);

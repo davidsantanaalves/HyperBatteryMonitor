@@ -3,6 +3,7 @@ using System.Reflection;
 using HyperXBatteryTray.Devices;
 using HyperXBatteryTray.Hid;
 using HyperXBatteryTray.Monitoring;
+using HyperXBatteryTray.Settings;
 
 internal static class Program
 {
@@ -27,6 +28,12 @@ internal static class Program
     {
         (string Name, Func<Task> Test)[] tests =
         [
+            ("Cloud III passive queries, events, RF recovery and EOF", Passive),
+            ("late primary report cannot reach a replacement session", LateReport),
+            ("alternate Cloud III requires explicit passive selection", Alternate),
+            ("ambiguous receivers cannot authorize Auto Power-Off", Ambiguous),
+            ("Bluetooth rejects late discovery and promotes verified HID", Bluetooth),
+            ("one scan per family pass and fresh topology on retry", Discovery),
             ("packet parsing", Parsing),
             ("Kingston single read and unchanged feature commands", Kingston),
             ("PlayStation response validation/retry bounds", PlayStation),
@@ -57,6 +64,139 @@ internal static class Program
             Console.WriteLine("PASS " + test.Name);
         }
         Console.WriteLine($"All {tests.Length} regression scenarios passed.");
+    }
+
+    private static Task Discovery()
+    {
+        using var receiver = new ReceiverAwareDevice("HyperX Cloud III",
+            [new() { Definition = Cloud3WirelessDevice.Definition, Factory = () => new Cloud3WirelessDevice() },
+             new() { Definition = Cloud3WirelessAlternateReceiverDevice.Definition,
+                 Factory = () => new Cloud3WirelessAlternateReceiverDevice() }]);
+        HidConnection.Present = _ => false;
+        Check(!receiver.Connect() && HidConnection.Scans == 1, "repeated scan on missing receivers");
+        ScriptCloud(new PacketStream());
+        HidConnection.Present = d => d.ProductId == 0x05B7;
+        Check(receiver.Connect() && HidConnection.Scans == 2, "hotplug missed");
+        return Task.CompletedTask;
+    }
+
+    private static ReceiverAwareDevice Cloud() => new("HyperX Cloud III",
+        [new() { Definition = Cloud3WirelessDevice.Definition, Factory = () => new Cloud3WirelessDevice() }]);
+
+    private static Func<int> ScriptCloud(PacketStream input)
+    {
+        HidConnection.Input = input;
+        int queries = 0;
+        HidConnection.Output = command =>
+        {
+            if (command[1] == 0x89) Interlocked.Increment(ref queries);
+            input.Packet(0x66, command[1], 1, 0, 80);
+        };
+        return () => queries;
+    }
+
+    private static async Task Passive()
+    {
+        var input = new PacketStream();
+        var queries = ScriptCloud(input);
+        using var receiver = Cloud();
+        using var monitor = new BatteryMonitor(receiver, DeviceMonitoringMode.ListenOnly)
+            { IntervalMilliseconds = 15 };
+        var connections = new ConcurrentQueue<bool>();
+        monitor.ConnectionChanged += (_, value) => connections.Enqueue(value);
+        monitor.Start();
+        await Until(() => connections.Contains(true) && receiver.IsMicrophoneMuteStateKnown);
+        input.Packet(0x66, 0x0D, 1, 0, 72);
+        input.Packet(0x66, 0x0C, 0);
+        input.Packet(0x66, 0x0A, 0);
+        await Until(() => receiver.Battery == 72 && !receiver.IsCharging && !receiver.IsMicrophoneMuted);
+        await Task.Delay(80);
+        Check(queries() == 1 && receiver.IsListening, "healthy listener polled");
+        int writes = 0;
+        HidConnection.Output = command =>
+        {
+            if (command[1] == 0x02) Interlocked.Increment(ref writes);
+            if (command[1] == 0x85) input.Packet(0x66, 0x85, 20);
+        };
+        Check(await receiver.SetAutoPowerOffAsync(20) && writes == 1, "APO readback / write count");
+        HidConnection.Output = _ => { };
+        Task<int?> pending = receiver.QueryAutoPowerOffAsync();
+        input.Packet(0x66, 0x0D, 0, 0, 0);
+        await Until(() => connections.Contains(false));
+        Check(await pending == null && !receiver.SupportsAutoPowerOff && receiver.IsListening, "RF-off session");
+        queries = ScriptCloud(input);
+        input.Packet(0x66, 0x0F, 1);
+        await Until(() => connections.Count == 3);
+        Check(queries() == 1 && receiver.IsConnected, "missing power-on validation");
+        HidConnection.Present = _ => false;
+        input.Packet();
+        await Until(() => !receiver.IsListening && connections.Count == 4);
+    }
+
+    private static async Task LateReport()
+    {
+        var input = HidConnection.Input = new PacketStream { IgnoreCancellationAndDisposal = true };
+        using var driver = new Cloud3WirelessDevice();
+        Check(driver.Connect(), "open");
+        await input.Reading.Task;
+        driver.Disconnect();
+        Check(!driver.Connect(), "duplicate pending reader");
+        input.Packet(0x66, 0x0D, 1, 0, 88);
+        HidConnection.Input = new PacketStream();
+        await Until(driver.Connect);
+        Check(driver.Battery == -1, "late battery");
+    }
+
+    private static async Task Alternate()
+    {
+        foreach (var mode in Enum.GetValues<DeviceMonitoringMode>())
+        {
+            ScriptCloud(new PacketStream());
+            using var receiver = new ReceiverAwareDevice("HyperX Cloud III",
+                [new() { Definition = Cloud3WirelessAlternateReceiverDevice.Definition,
+                    Factory = () => new Cloud3WirelessAlternateReceiverDevice() }], mode);
+            receiver.EnableListenOnlyMonitoring();
+            Check(receiver.Connect() && await receiver.QueryBatteryAsync() == 80 &&
+                receiver.IsListening == (mode == DeviceMonitoringMode.ListenOnly),
+                "0FCC inherited the original default or lost explicit opt-in");
+        }
+    }
+
+    private static async Task Ambiguous()
+    {
+        using var receiver = new ReceiverAwareDevice("HyperX Cloud III",
+            Enumerable.Range(0, 2).Select(_ => new HyperXDeviceRegistration
+            {
+                Definition = Cloud3WirelessDevice.Definition,
+                Factory = () => { ScriptCloud(new PacketStream()); return new Cloud3WirelessDevice(); }
+            }).ToArray());
+        receiver.EnableListenOnlyMonitoring();
+        Check(receiver.Connect() && await receiver.QueryBatteryAsync() == null &&
+            !receiver.IsListening && !await receiver.SetAutoPowerOffAsync(20), "ambiguous control");
+    }
+
+    private static async Task Bluetooth()
+    {
+        var stale = new TaskCompletionSource<int?>();
+        BluetoothBatteryProbe.Read = _ => stale.Task;
+        using var bt = new BluetoothBatteryDevice("test");
+        Check(!bt.Connect(), "pending discovery");
+        bt.Disconnect();
+        stale.SetResult(25);
+        BluetoothBatteryProbe.Read = _ => Task.FromResult<int?>(80);
+        Check(bt.Connect() && bt.Battery == 80, "stale discovery");
+        HidConnection.Present = _ => false;
+        using var fallback = new BluetoothFallbackDevice(Cloud(), "test");
+        fallback.EnableListenOnlyMonitoring();
+        Check(fallback.Connect() && fallback.IsUsingBluetooth && !fallback.IsListening &&
+            !await fallback.SetAutoPowerOffAsync(20), "Bluetooth must be battery-only");
+        int generation = fallback.SessionGeneration;
+        ScriptCloud(new PacketStream());
+        HidConnection.Present = _ => true;
+        typeof(BluetoothFallbackDevice).GetField("_nextHidRecoveryProbeUtc",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(fallback, DateTime.MinValue);
+        Check(await fallback.QueryBatteryAsync() == 80 && fallback.SessionGeneration != generation &&
+            fallback.IsListening && fallback.SupportsAutoPowerOff, "verified USB promotion");
     }
 
     private static async Task SlowInvalidation()

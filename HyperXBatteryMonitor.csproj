@@ -1,4 +1,8 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk" InitialTargets="CheckDistributionSdk">
+  <Target Name="CheckDistributionSdk" Condition="'$(HBMDistributionSdk)' != ''">
+    <Error Condition="'$(NETCoreSdkVersion)' != '10.0.405' Or '$(MSBuildSDKsPath)' != '$(HBMDistributionSdk)'"
+           Text="Distribution requires the preflighted .NET SDK 10.0.405." />
+  </Target>
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.17763.0</TargetFramework>
@@ -7,7 +11,7 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>2.5.0</Version>
+    <Version>2.5.1</Version>
     <!-- Single source of truth for build channel and Beta sequence. -->
     <ReleaseChannel>Stable</ReleaseChannel>
     <BetaNumber>0</BetaNumber>
@@ -23,6 +27,9 @@
 
   <!-- Embed channel identity into the executable; consumers never read the .csproj at runtime. -->
   <ItemGroup>
+    <!-- Public DER SPKIs only. Distribution refuses empty or unconfirmed values. -->
+    <AssemblyMetadata Include="HBMSigningSpki" Value="MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOlioUxJsVuvkQllaGCfTW9xPQpYI5Z9xFWn6HzeAzxsrqLmF+1usYiicFqJJWK5Fj47/CI5PW/MDLUHCpmdvFw==" />
+    <AssemblyMetadata Include="HBMRecoverySpki" Value="MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOlJOlcnDHpGMvI7wYMwMe/abEleRFQ51ABbWOCgJGDviUGDnMyUq5MN4iI0IVmKLmxJFc/j9ulHf4u3Ki+hCKw==" />
     <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
       <_Parameter1>HBMReleaseChannel</_Parameter1>
       <_Parameter2>$(ReleaseChannel)</_Parameter2>

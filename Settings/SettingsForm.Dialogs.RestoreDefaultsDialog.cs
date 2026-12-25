@@ -43,6 +43,8 @@ public sealed partial class SettingsForm : Form
                 BackColor = Color.Transparent
             };
 
+            questionIcon.Disposed += (_, _) => questionIcon.Image?.Dispose();
+
             Label questionLabel = new()
             {
                 AutoSize = false,

@@ -2,15 +2,10 @@ name: Validate Windows Targeting
 
 on:
   pull_request:
-    paths:
-      - '**/*.csproj'
-      - '.github/workflows/validate-windows-targeting.yml'
   push:
     branches:
       - main
-    paths:
-      - '**/*.csproj'
-      - '.github/workflows/validate-windows-targeting.yml'
+      - 'develop/**'
   workflow_dispatch:
 
 permissions:
@@ -20,7 +15,9 @@ jobs:
   validate-windows-targeting:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Verify Windows projects support cross-platform restore
         shell: python
         run: |
@@ -65,3 +62,35 @@ jobs:
                   print(f"::error::{error}")
               sys.exit(1)
           print("PASS: all Windows-targeted projects enable cross-platform restore.")
+
+  regression:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 10.0.405
+      - name: Build and run Windows contracts
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!(Test-Path global.json)) { '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' | Set-Content global.json }
+          if ((dotnet --version) -ne '10.0.405') { throw 'Unexpected SDK' }
+          ./Release/Sign-Update.ps1 -SelfTest
+          ./Release/Build-Release.ps1 -DotNetRoot (Split-Path (Get-Command dotnet.exe).Source) -CheckToolchainOnly
+          ./Tests/Installer/PreviousInstall.Tests.ps1
+          dotnet build HyperXBatteryMonitor.csproj -c Debug -warnaserror
+          dotnet build Tests/StingerCore -c Release -warnaserror
+          dotnet build Tests/StingerCoreUi -c Release -warnaserror
+          dotnet Tests/StingerCore/bin/Release/net10.0/StingerCore.Tests.dll
+          $ui = 'Tests/StingerCoreUi/bin/Release/net10.0-windows10.0.17763.0/StingerCoreUi.Tests.dll'
+          dotnet $ui
+          foreach ($suite in '--user-data-contracts','--installation-gate','--recovery-contracts','--update-contracts') {
+            dotnet $ui $suite
+          }
+          $beta = Join-Path $env:RUNNER_TEMP beta
+          dotnet build Tests/StingerCoreUi -c Release -warnaserror --artifacts-path $beta -p:ReleaseChannel=Beta -p:BetaNumber=1
+          dotnet "$beta/bin/StingerCoreUi.Tests/release/StingerCoreUi.Tests.dll" --monitor-contracts

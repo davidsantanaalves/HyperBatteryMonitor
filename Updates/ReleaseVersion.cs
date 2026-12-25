@@ -31,11 +31,11 @@ internal readonly record struct ReleaseVersion : IComparable<ReleaseVersion>
     public static bool TryParse(string? text, out ReleaseVersion version)
     {
         version = default;
-        if (string.IsNullOrEmpty(text))
+        if (string.IsNullOrEmpty(text) || text.Length > 200)
             return false;
 
         Match match = VersionPattern.Match(text);
-        if (!match.Success ||
+        if (!match.Success || match.Length != text.Length ||
             !int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int major) ||
             !int.TryParse(match.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int minor) ||
             !int.TryParse(match.Groups[3].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int patch))

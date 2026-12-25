@@ -27,7 +27,6 @@ public sealed partial class SettingsForm : Form
         private int _editOriginalIndex;
         private bool _editingDeviceSelection;
         private bool _selectionInProgress;
-        private readonly ClickOutsideFilter _clickOutsideFilter;
         private AppLanguage _language = AppLanguage.English;
 
         public event EventHandler? SelectionChanged;
@@ -95,9 +94,6 @@ public sealed partial class SettingsForm : Form
 
         public DeviceSelector()
         {
-            _clickOutsideFilter = new ClickOutsideFilter(this);
-            Application.AddMessageFilter(_clickOutsideFilter);
-
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = Color.Transparent;
 
@@ -267,8 +263,9 @@ public sealed partial class SettingsForm : Form
         private void UpdateSelectedImage()
         {
             string? path = _selectedIndex > 0 && _selectedIndex <= _options.Count ? _options[_selectedIndex - 1].ImagePath : null;
-            _selectedImage.Image?.Dispose();
+            var previous = _selectedImage.Image;
             _selectedImage.Image = null;
+            previous?.Dispose();
             if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
             {
                 try
@@ -436,8 +433,6 @@ public sealed partial class SettingsForm : Form
         {
             if (disposing)
             {
-                Application.RemoveMessageFilter(_clickOutsideFilter);
-                _popup?.Close();
                 _popup?.Dispose();
                 _selectedImage?.Image?.Dispose();
             }
@@ -487,6 +482,13 @@ public sealed partial class SettingsForm : Form
             public SearchPopup(DeviceSelector owner, List<DeviceOption> options, bool dark, AppLanguage language, Action<int> select)
             {
                 _options = options; _dark = dark; _language = language; _select = select;
+                var filter = new ClickOutsideFilter(owner);
+                VisibleChanged += (_, _) =>
+                {
+                    if (Visible) Application.AddMessageFilter(filter);
+                    else Application.RemoveMessageFilter(filter);
+                };
+                Disposed += (_, _) => Application.RemoveMessageFilter(filter);
                 FormBorderStyle = FormBorderStyle.None;
                 StartPosition = FormStartPosition.Manual;
                 ShowInTaskbar = false;
@@ -637,6 +639,7 @@ public sealed partial class SettingsForm : Form
             private readonly string _name;
             private readonly string? _imagePath;
             private Image? _image;
+            private bool _loaded;
             private readonly bool _dark;
             private bool _hover;
 
@@ -644,7 +647,6 @@ public sealed partial class SettingsForm : Form
             {
                 _name = name; _imagePath = imagePath; _dark = dark;
                 SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-                LoadImage();
                 MouseEnter += (_, _) => { _hover = true; Invalidate(); };
                 MouseLeave += (_, _) => { _hover = false; Invalidate(); };
             }
@@ -667,6 +669,11 @@ public sealed partial class SettingsForm : Form
                 {
                     using Brush hover = new SolidBrush(_dark ? Color.FromArgb(48, 53, 58) : Color.FromArgb(242, 246, 251));
                     e.Graphics.FillRectangle(hover, ClientRectangle);
+                }
+                if (!_loaded)
+                {
+                    _loaded = true;
+                    LoadImage();
                 }
                 if (_image != null)
                     e.Graphics.DrawImage(_image, new Rectangle(10, 8, 48, 48));

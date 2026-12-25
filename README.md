@@ -13,7 +13,7 @@
 [![Windows 10 or later](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#requirements)
 
 <!-- The installer name includes the version. Update the URL, accessible text and installation link together for each stable release. -->
-<a href="https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/download/v2.5.0/HyperBatteryMonitor-Setup-v2.5.0.exe" title="Download Hyper Battery Monitor v2.5.0 for Windows (.exe)"><img src="Assets/Branding/download-windows.svg" alt="Download Hyper Battery Monitor v2.5.0 for Windows (.exe)" width="204" height="56"></a> &nbsp; <a href="https://apps.microsoft.com/detail/9N4G6WKMM4QJ"><img src="Assets/Branding/download-microsoft-store.svg" alt="Get Hyper Battery Monitor from the Microsoft Store" width="204" height="56"></a>
+<a href="https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/download/v2.5.1/HyperBatteryMonitor-Setup-v2.5.1.exe" title="Download Hyper Battery Monitor v2.5.1 for Windows (.exe)"><img src="Assets/Branding/download-windows.svg" alt="Download Hyper Battery Monitor v2.5.1 for Windows (.exe)" width="204" height="56"></a> &nbsp; <a href="https://apps.microsoft.com/detail/9N4G6WKMM4QJ"><img src="Assets/Branding/download-microsoft-store.svg" alt="Get Hyper Battery Monitor from the Microsoft Store" width="204" height="56"></a>
 
 [Supported devices](#supported-devices) · [Installation](#installation) · [Screenshots](#screenshots) · [Release notes](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/latest)
 
@@ -48,13 +48,18 @@ Hyper Battery Monitor (HBM) is a lightweight Windows app for HyperX wireless hea
 
 ## Requirements
 
-You need Windows 10 or later and a [supported HyperX wireless headset](#supported-devices) with a compatible receiver or connection. The Windows installer includes .NET 10.
+The desktop build targets Windows 10 version 1809 or later with x64 support. You need a [supported HyperX wireless headset](#supported-devices) with a compatible receiver or connection. The Windows installer includes .NET 10.
 
 ## Installation
 
-1. [Download the v2.5.0 installer](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/download/v2.5.0/HyperBatteryMonitor-Setup-v2.5.0.exe) and run `HyperBatteryMonitor-Setup-v2.5.0.exe`, or install HBM from the [Microsoft Store](https://apps.microsoft.com/detail/9N4G6WKMM4QJ).
-2. If you use the installer, choose whether to install for yourself or for all users. Leave **Clean Installation** off to keep your settings and battery history.
-3. Turn on your headset, connect its receiver and open HBM. Look for the HBM icon in the Windows notification area.
+**GitHub Stable 2.5.1 is available ahead of Microsoft Store certification.** Independent verification of the initial trust record is pending until the official Store package becomes available.
+
+1. Use the [Microsoft Store](https://apps.microsoft.com/detail/9N4G6WKMM4QJ) for Store installations and updates. For your first GitHub installation or upgrade from an older client, [verify Setup against the official Store package](SECURITY.md#first-github-installation-or-upgrade-to-251) before running it.
+2. **Install for yourself only.** Run Setup from your normal Windows desktop without elevation. If prompted, choose the current user. Even if Setup offers an all-users option, 2.5.1 refuses it. If HBM is installed for all users, keep the existing installation. Do not uninstall, change scope or run Setup as administrator to work around a refusal.
+3. Exit all copies from the tray, including older or portable copies. Back up your profile before upgrading. Leave **Clean Installation** unchecked to keep settings and battery history. Selecting it requests deletion of those data. Diagnostic capture still requires consent.
+4. After successful Setup, open HBM and check the tray icon and your startup preference. If Setup stops or the result is uncertain, follow the [recovery instructions](SECURITY.md#recovery) before launching HBM.
+
+Monitoring works offline. GitHub updates require a fresh online check even when the installer is already cached. The HBM update signature authenticates the update within the app. It does not provide Windows Authenticode signing or remove Windows security warnings.
 
 ## Usage
 
@@ -201,11 +206,11 @@ When your headset reports charging, HBM updates the battery icon in the Settings
 
 In Settings, choose a critical battery percentage and decide whether to display a notification, blink the tray icon or both. You can also enable a separate alert for a full charge on supported headsets.
 
-## What's New in Version 2.5.0
+## What's New in Version 2.5.1
 
-Compatible headsets can use event-driven status updates, with Polling and Listen-only options where supported. Device Settings can change Auto Power-Off on compatible devices. Device selection previews battery level, estimated runtime, and verified Auto Power-Off where available. The release adds Cloud Stinger Core Wireless DTS support, optional local diagnostics, and improvements to the tray, Settings, and installer.
+Version 2.5.1 adds signed GitHub update manifests and strengthens protection for settings and battery history during upgrades. Settings and tray updates do less repeated work. Compatible devices can use Listen-only monitoring without scheduled polling while events are healthy.
 
-See the [v2.5.0 release notes](Release/ReleaseNotes-v2.5.0.md) for details and hardware limitations.
+See the [v2.5.1 release notes](Release/ReleaseNotes-v2.5.1.md) for details and hardware limitations.
 
 <details>
 <summary>Previous releases · v2.4.1 and v2.4.0</summary>
@@ -225,6 +230,7 @@ Version 2.4.0 consolidates the changes from the 2.4.0 beta series, expanding Hyp
 * **Adaptive HID discovery** validates candidate control interfaces using battery responses, remembers working interface preferences, and revalidates them after reconnection. This release also fixes a Windows SetupAPI HID path extraction issue.
 * **Windows Bluetooth fallback** reads the battery level on selected models when Windows provides a valid percentage. Working USB/HID reporting takes priority.
 * The **updater** adds Stable/Beta channels, contextual *See what's new* release notes, themed dialogs, more responsive Auto Detect, and better control over returning to an older Stable release.
+* Installing a downloaded update requires an internet connection. HBM checks the selected channel’s latest eligible GitHub release again and verifies the installer’s version, size and SHA-256 before starting Setup.
 * For a **clean installation**, the updater stages a validated installer under the current user's `%TEMP%`, away from the user-data directory, and handles an older cached installer that is still running during cleanup. Normal updates preserve settings and history. A selected clean installation removes them.
 
 Some hardware/firmware combinations and Bluetooth/TIO scenarios still need field validation. Battery percentage for the Cloud Stinger Core PlayStation receiver may be overestimated while charging. For more information, see the [v2.4.0 release notes](Release/ReleaseNotes-v2.4.0.md).
@@ -233,7 +239,7 @@ Some hardware/firmware combinations and Bluetooth/TIO scenarios still need field
 
 ## Project Status
 
-HBM is under active development. [Version 2.5.0](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/tag/v2.5.0) is a stable release. See [all releases](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases) for updates and beta builds.
+HBM is under active development. [Version 2.5.1](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/tag/v2.5.1) is a stable release. See [all releases](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases) for updates and beta builds.
 
 ## Technology
 

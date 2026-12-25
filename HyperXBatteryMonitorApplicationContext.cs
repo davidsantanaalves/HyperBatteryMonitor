@@ -19,7 +19,10 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
     private const int NotifyIconMaximumTextLength = 127;
 
     private readonly NotifyIcon _notifyIcon;
-    private readonly HyperXDeviceManager _deviceManager;
+    private (string Device, DeviceMonitoringMode Mode, DeviceMonitoringMode Explicit) _monitoring;
+    private (bool Low, bool Full, int Threshold) _alerts;
+    private (bool, bool, int) AlertPreferences =>
+        (_settings.NotifyOnLowBattery, _settings.NotifyWhenFullyCharged, _settings.CriticalBatteryPercent);
     private BatteryMonitor? _batteryMonitor;
     private IHyperXDevice? _device;
     private readonly SettingsManager _settingsManager;
@@ -30,47 +33,40 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
     private readonly BatteryRemainingTimeEstimator _batteryRemainingTimeEstimator;
 
     private Icon? _currentApplicationIcon;
+    private Icon? _alternateIcon;
+    private readonly record struct TrayFrame(string? Suffix, int Battery, bool Overlay,
+        AdvancedDisplayMode? Advanced = null, Color Color = default);
+    private readonly record struct TrayStatus(string Selection, AppLanguage Language, bool Connected,
+        int Battery, bool Charging, bool Microphone, bool Known, bool Muted, bool PowerOff,
+        int? Minutes, DeviceMonitoringMode Mode, string? Remaining);
+    private TrayStatus? _lastStatus;
+    private TrayFrame? _currentFrame, _alternateFrame;
+    private int _trayPixels;
+    private bool _trayDark;
     private SettingsForm? _settingsForm;
     private TrayContextMenuForm? _trayMenu;
     private bool _blinkState;
     private bool _isCharging;
     private bool _isMicrophoneMuted;
     private CancellationTokenSource? _autoPowerOffSnapshotCts;
-    private bool _autoPowerOffSnapshotAttempted;
+    private int? _autoPowerOffSession;
     private System.Windows.Forms.Timer? _blinkTimer;
     private System.Windows.Forms.Timer? _leftClickTimer;
     private bool _leftClickPending;
     private Point _leftClickScreenLocation;
 
-    public HyperXBatteryMonitorApplicationContext()
+    internal HyperXBatteryMonitorApplicationContext(SettingsManager manager, AppSettings preferences,
+        BatteryHistoryData history)
     {
-        _settingsManager = new SettingsManager();
-        _settings = _settingsManager.Load();
+        InstallationGate.VerifyMonitoring(ApplicationRuntime.UserDataDirectory);
+        _settingsManager = manager;
+        _settings = preferences;
         _notificationService = new NotificationService();
         _updateCoordinator = new UpdateCoordinator(_settings);
-        _batteryRemainingTimeEstimator = new BatteryRemainingTimeEstimator(
-            _settingsManager.LoadBatteryHistory());
+        _batteryRemainingTimeEstimator = new BatteryRemainingTimeEstimator(history);
 
-        if (!_settings.ThemeConfigured)
-        {
-            _settings.Theme = AppTheme.System;
-            _settings.ThemeConfigured = true;
-            _settingsManager.Save(_settings);
-        }
-
-        _deviceManager = new HyperXDeviceManager();
-
-        // Do not enumerate or open HID devices until the user has explicitly
-        // selected a supported device in Settings.
-        if (!string.IsNullOrWhiteSpace(_settings.SelectedDevice))
-            InitializeSelectedDevice();
-
-        _currentApplicationIcon = CreateTrayIcon();
-        _notifyIcon = new NotifyIcon
-        {
-            Icon = _currentApplicationIcon,
-            Visible = true
-        };
+        _alerts = AlertPreferences;
+        _notifyIcon = new NotifyIcon();
         _notifyIcon.MouseUp += NotifyIcon_MouseUp;
         SystemEvents.UserPreferenceChanged += SystemEvents_UserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged += SystemEvents_DisplaySettingsChanged;
@@ -80,51 +76,45 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         _ = _toastActivationDispatcher.Handle;
         UpdateNotificationService.OpenAboutRequested += OnUpdateToastActivated;
         BetaDiagnostics.DetailedCaptureTransitioned += OnDetailedCaptureTransitioned;
-        // Resume after the WinForms message loop starts, so toast activation and
-        // UI navigation are ready even on a cold launch.
-        Application.Idle += ResumeDetailedCaptureOnStartup;
+        // Inspect legacy records without prompting or delaying monitoring. Resume lives in About.
+        Application.Idle += CheckCaptureOnStartup;
 
-        ApplyLocalization();
-        ApplyTheme();
-        UpdateTrayIcon();
-        RestartBlinkTimer();
-
+        InitializeSelectedDevice();
         UpdateTray();
-
+        _notifyIcon.Visible = true;
         if (string.IsNullOrWhiteSpace(_settings.SelectedDevice))
             Application.Idle += Application_Idle;
 
-        if (_batteryMonitor != null)
-            _batteryMonitor.Start();
-
-        _updateCoordinator.Start();
+        // Run after Program releases the thread-owned startup gate.
+        _toastActivationDispatcher.BeginInvoke((MethodInvoker)(() => _ = _updateCoordinator.StartAsync()));
         if (UpdateNotificationService.ConsumePendingOpenAbout())
             OnUpdateToastActivated();
     }
 
     private void InitializeSelectedDevice()
     {
+        string selected = _settings.SelectedDevice;
+        var mode = _settings.GetMonitoringMode(selected);
+        var explicitMode = _settings.DeviceMonitoringModes.GetValueOrDefault(
+            HyperXDeviceManager.GetSelectionModelName(selected));
+        // 0FCC needs an explicit opt-in even when the family's default is Listen-only.
+        if (_monitoring == (selected, mode, explicitMode)) return;
+
         DisposeDeviceMonitor();
+        _notificationService.ResetState();
+        _device = HyperXDeviceManager.CreateDevice(selected, explicitMode);
+        _monitoring = (selected, mode, explicitMode);
+        _settingsForm?.SetDevice(_device);
+        if (_device == null) return;
 
-        if (string.IsNullOrWhiteSpace(_settings.SelectedDevice))
-            return;
-
-        _device = _deviceManager.GetAvailableDevice(_settings.SelectedDevice,
-            _settings.GetMonitoringMode(_settings.SelectedDevice));
-
-        if (_device == null)
-            return;
-
-        _batteryMonitor = new BatteryMonitor(_device, _settings.GetMonitoringMode(_settings.SelectedDevice))
-        {
-            IntervalMilliseconds = 5000
-        };
-
+        _batteryMonitor = new BatteryMonitor(_device, mode,
+            callback => _toastActivationDispatcher.BeginInvoke(callback));
         _batteryMonitor.BatteryChanged += BatteryMonitor_BatteryChanged;
         _batteryMonitor.ConnectionChanged += BatteryMonitor_ConnectionChanged;
         _batteryMonitor.ChargingChanged += BatteryMonitor_ChargingChanged;
         _batteryMonitor.MicrophoneMuteChanged += BatteryMonitor_MicrophoneMuteChanged;
         _batteryMonitor.MicrophoneMuteStateInvalidated += BatteryMonitor_MicrophoneMuteStateInvalidated;
+        _batteryMonitor.Start();
     }
 
     private void DisposeDeviceMonitor()
@@ -153,32 +143,13 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         ShowSettings(null, EventArgs.Empty);
     }
 
-    private void SystemEvents_UserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
-    {
-        // The notification area can change its icon size with Windows scaling.
-        // Refresh on the UI thread, not on the SystemEvents callback thread.
-        QueueTrayIconRefresh();
-        if (_settings.Theme != AppTheme.System || _trayMenu == null || _trayMenu.IsDisposed)
-            return;
-
-        if (_trayMenu.IsHandleCreated)
-        {
-            try
-            {
-                _trayMenu.BeginInvoke((MethodInvoker)(() =>
-                    _trayMenu?.ApplyTheme(GetEffectiveTheme() == AppTheme.Dark)));
-            }
-            catch (InvalidOperationException)
-            {
-                // The application is shutting down or the handle is no longer valid.
-            }
-        }
-    }
+    private void SystemEvents_UserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e) =>
+        QueueTrayIconRefresh(refreshTheme: true);
 
     private void SystemEvents_DisplaySettingsChanged(object? sender, EventArgs e) =>
         QueueTrayIconRefresh();
 
-    private void QueueTrayIconRefresh()
+    private void QueueTrayIconRefresh(bool refreshTheme = false)
     {
         if (_toastActivationDispatcher.IsDisposed || !_toastActivationDispatcher.IsHandleCreated)
             return;
@@ -186,8 +157,11 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         {
             _toastActivationDispatcher.BeginInvoke((MethodInvoker)(() =>
             {
-                if (!_toastActivationDispatcher.IsDisposed)
-                    UpdateTrayIcon();
+                if (_toastActivationDispatcher.IsDisposed) return;
+                RefreshTrayAppearance();
+                UpdateTrayIcon();
+                if (refreshTheme && _settings.Theme == AppTheme.System && _trayMenu is { IsDisposed: false })
+                    _trayMenu.ApplyTheme(_trayDark);
             }));
         }
         catch (InvalidOperationException)
@@ -225,17 +199,6 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
             : _settings.Theme;
 
 
-
-    private void ApplyLocalization()
-    {
-        _trayMenu?.ApplyLocalization();
-        UpdateTray();
-    }
-
-    private void ApplyTheme()
-    {
-        _trayMenu?.ApplyTheme(GetEffectiveTheme() == AppTheme.Dark);
-    }
 
     private void NotifyIcon_MouseUp(object? sender, MouseEventArgs e)
     {
@@ -295,7 +258,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
                 _device,
                 _isCharging,
                 GetCurrentBatteryRemainingTime(),
-                GetEffectiveTheme(),
+                _trayDark ? AppTheme.Dark : AppTheme.Light,
                 ShowSettings,
                 ExitApplication);
             _trayMenu.FormClosed += (_, _) => _trayMenu = null;
@@ -308,8 +271,6 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
                 GetCurrentBatteryRemainingTime());
         }
 
-        _trayMenu.ApplyLocalization();
-        _trayMenu.ApplyTheme(GetEffectiveTheme() == AppTheme.Dark);
         _trayMenu.ShowAt(screenLocation);
     }
 
@@ -342,19 +303,49 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         _settingsForm.Activate();
     }
 
-    private void ResumeDetailedCaptureOnStartup(object? sender, EventArgs e)
+    private async void CheckCaptureOnStartup(object? sender, EventArgs e)
     {
-        Application.Idle -= ResumeDetailedCaptureOnStartup;
-        try { BetaDiagnostics.TryResumeDetailedCapture(); }
+        Application.Idle -= CheckCaptureOnStartup;
+        if (InstallationGate.MonitorOnly)
+        {
+            _notifyIcon.ShowBalloonTip(10000, L("BetaDiagnosticsDialogTitle"), L("CaptureReadOnly"), ToolTipIcon.Warning);
+            return;
+        }
+        try
+        {
+            await Task.Run(() =>
+            {
+                using var gate = InstallationGate.Enter(ApplicationRuntime.UserDataDirectory, startup: true);
+                return BetaDiagnostics.GetResumeCandidate();
+            });
+            if (!_toastActivationDispatcher.IsDisposed && (BetaDiagnostics.RevocationPending ||
+                (BetaDiagnostics.ScopeUnavailable && !BetaDiagnostics.ScopeBusy)))
+                _notifyIcon.ShowBalloonTip(10000, Localization.Get("BetaDiagnosticsDialogTitle", _settings.Language),
+                    Localization.Get(BetaDiagnostics.RevocationPending ? "BetaDiagnosticsCaptureRevokeFailure"
+                        : "BetaDiagnosticsCheckFailed", _settings.Language), ToolTipIcon.Warning);
+        }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine(
-                $"Could not resume detailed capture: {ex.GetType().Name}");
+            System.Diagnostics.Debug.WriteLine($"Diagnostics check unavailable: {ex.GetType().Name}");
         }
     }
 
+    private static void QueueCaptureNotification(BetaDiagnostics.DetailedCaptureTransition kind,
+        long generation, Action<Action> post, Action notify)
+    {
+        post(() =>
+        {
+            if (!BetaDiagnostics.IsCurrentTransition(kind, generation)) return;
+            try { notify(); }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Diagnostics toast unavailable: {ex.GetType().Name}");
+            }
+        });
+    }
+
     private void OnDetailedCaptureTransitioned(BetaDiagnostics.DetailedCaptureTransition transition,
-        int durationHours)
+        int durationHours, long generation)
     {
         try
         {
@@ -387,10 +378,8 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
                 }
             }
 
-            if (_toastActivationDispatcher.InvokeRequired)
-                _toastActivationDispatcher.BeginInvoke((Action)NotifyOnUiThread);
-            else
-                NotifyOnUiThread();
+            QueueCaptureNotification(transition, generation,
+                callback => _toastActivationDispatcher.BeginInvoke(callback), NotifyOnUiThread);
         }
         catch (InvalidOperationException) { /* Application is shutting down. */ }
     }
@@ -432,6 +421,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
 
     private void SettingsForm_DeviceAutoPowerOffSnapshotChanged(object? sender, EventArgs e)
     {
+        _autoPowerOffSnapshotCts?.Cancel();
         UpdateTray();
     }
 
@@ -442,52 +432,31 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         if (!HyperXDeviceManager.IsSameDevice(_settings.SelectedDevice, model))
             return;
 
-        try
-        {
-            InitializeSelectedDevice();
-            _settingsForm?.SetDevice(_device);
-            _settingsForm?.SetBatteryRemainingTime(GetCurrentBatteryRemainingTime());
-            _batteryMonitor?.Start();
-            RestartBlinkTimer();
-            UpdateTrayIcon();
-            UpdateTray();
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(_settingsForm,
-                string.Format(L("SaveError"), ex.Message), Application.ProductName,
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
+        SettingsForm_SettingsApplied(sender, EventArgs.Empty);
     }
 
     private void SettingsForm_SettingsApplied(object? sender, EventArgs e)
     {
         try
         {
-            _settingsManager.Save(_settings);
             _updateCoordinator.PreferencesChanged();
-            _notificationService.ResetState();
             InitializeSelectedDevice();
-            _settingsForm?.SetDevice(_device);
-            _settingsForm?.SetBatteryRemainingTime(
-                GetCurrentBatteryRemainingTime());
-            ApplyLocalization();
-            ApplyTheme();
-            RestartBlinkTimer();
-            UpdateTrayIcon();
+            if (_alerts != AlertPreferences)
+            {
+                _alerts = AlertPreferences;
+                _notificationService.ResetState();
+                if (_device is { IsConnected: true } device)
+                    _notificationService.Update(_settings.SelectedDevice, device.Battery, true, _isCharging, _settings);
+            }
+            RefreshTrayAppearance();
+            _trayMenu?.ApplyLocalization();
+            _trayMenu?.ApplyTheme(_trayDark);
             UpdateTray();
-
-            if (_batteryMonitor != null)
-                _batteryMonitor.Start();
         }
         catch (Exception ex)
         {
-            MessageBox.Show(
-                _settingsForm,
-                string.Format(L("SaveError"), ex.Message),
-                Application.ProductName,
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error);
+            MessageBox.Show(_settingsForm, string.Format(L("SaveError"), ex.Message),
+                Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -505,32 +474,27 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
                 _settings);
         }
 
-        UpdateTrayIcon();
         UpdateTray();
-        _trayMenu?.UpdateDevice(
-            _device,
-            _isCharging,
-            GetCurrentBatteryRemainingTime());
     }
 
     private void ResetAutoPowerOffSnapshot()
     {
         _autoPowerOffSnapshotCts?.Cancel();
         _autoPowerOffSnapshotCts = null;
-        _autoPowerOffSnapshotAttempted = false;
+        _autoPowerOffSession = null;
         _settings.RuntimeAutoPowerOffMinutes = null;
-        _settingsForm?.RefreshRuntimeStatusSummary();
     }
 
     private async void StartAutoPowerOffSnapshot()
     {
-        if (_autoPowerOffSnapshotAttempted ||
-            _device is not IAutoPowerOffDevice { SupportsAutoPowerOff: true } control ||
+        if (_device is not IAutoPowerOffDevice { SupportsAutoPowerOff: true } control ||
+            _autoPowerOffSession == _device.SessionGeneration ||
             _device.Battery is < 0 or > 100)
             return;
 
         IHyperXDevice identity = _device;
-        _autoPowerOffSnapshotAttempted = true;
+        int generation = identity.SessionGeneration;
+        _autoPowerOffSession = generation;
         CancellationTokenSource cts = new();
         _autoPowerOffSnapshotCts = cts;
         try
@@ -538,10 +502,11 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
             // One setting query per connection, not a recurring polling timer.
             int? value = await control.QueryAutoPowerOffAsync(cts.Token);
             if (!cts.IsCancellationRequested && ReferenceEquals(identity, _device) &&
+                generation == identity.SessionGeneration && control.SupportsAutoPowerOff &&
                 value is 0 or 10 or 20 or 30)
             {
                 _settings.RuntimeAutoPowerOffMinutes = value;
-                if (_settings.RememberVerifiedAutoPowerOff(_settings.SelectedDevice, value.Value))
+                if (!InstallationGate.MonitorOnly && _settings.RememberVerifiedAutoPowerOff(_settings.SelectedDevice, value.Value))
                 {
                     try { _settingsManager.Save(_settings); }
                     catch (Exception ex)
@@ -565,10 +530,9 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
 
     private void BatteryMonitor_ConnectionChanged(object? sender, bool connected)
     {
-        if (!connected)
-            ResetAutoPowerOffSnapshot();
-        if (!connected)
+        if (!connected || (_autoPowerOffSession.HasValue && _autoPowerOffSession != _device?.SessionGeneration))
         {
+            ResetAutoPowerOffSnapshot();
             _isCharging = false;
             _isMicrophoneMuted = false;
             _notificationService.ResetState();
@@ -586,10 +550,6 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
                 _settings);
         }
 
-        _settingsForm?.SetCharging(_isCharging);
-        if ((_blinkTimer != null) != ShouldRunBlinkTimer())
-            RestartBlinkTimer();
-        UpdateTrayIcon();
         UpdateTray();
         if (connected) StartAutoPowerOffSnapshot();
     }
@@ -611,13 +571,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
                 _settings);
         }
 
-        _settingsForm?.SetCharging(_isCharging);
-        UpdateTrayIcon();
         UpdateTray();
-        _trayMenu?.UpdateDevice(
-            _device,
-            _isCharging,
-            GetCurrentBatteryRemainingTime());
     }
 
     private void BatteryMonitor_MicrophoneMuteChanged(
@@ -629,61 +583,56 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         if (!muted)
             _blinkState = false;
 
-        UpdateTrayIcon();
+        _settingsForm?.RefreshRuntimeStatusSummary();
         UpdateTray();
     }
 
     private void BatteryMonitor_MicrophoneMuteStateInvalidated(object? sender, EventArgs e)
     {
-        if (_toastActivationDispatcher.IsDisposed || !_toastActivationDispatcher.IsHandleCreated)
-            return;
-        try
-        {
-            _toastActivationDispatcher.BeginInvoke((MethodInvoker)(() =>
-            {
-                if (!ReferenceEquals(sender, _batteryMonitor)) return;
-                // Read current state: a fresh packet may have arrived since the
-                // invalidation was queued on the UI thread.
-                _isMicrophoneMuted = _device is { IsMicrophoneMuteStateKnown: true, IsMicrophoneMuted: true };
-                _blinkState = false;
-                UpdateTrayIcon();
-                UpdateTray();
-                _trayMenu?.UpdateDevice(_device, _isCharging, GetCurrentBatteryRemainingTime());
-            }));
-        }
-        catch (InvalidOperationException) { } // UI is shutting down.
+        _isMicrophoneMuted = _device is { IsMicrophoneMuteStateKnown: true, IsMicrophoneMuted: true };
+        _blinkState = false;
+        _settingsForm?.RefreshRuntimeStatusSummary();
+        UpdateTray();
     }
 
     private void UpdateTray()
     {
-        UpdateNotifyIconTooltip();
-        _trayMenu?.UpdateDevice(
-            _device,
-            _isCharging,
-            GetCurrentBatteryRemainingTime());
+        UpdateTrayIcon();
+        var remaining = GetCurrentBatteryRemainingTime();
+        int battery = _device?.Battery ?? -1;
+        bool connected = _device?.IsConnected == true && battery is >= 0 and <= 100;
+        var status = new TrayStatus(_settings.SelectedDevice, _settings.Language, connected, battery,
+            _isCharging, _device?.SupportsMicrophoneMuteMonitoring == true,
+            _device?.IsMicrophoneMuteStateKnown == true, _device?.IsMicrophoneMuted == true,
+            connected && _device is IAutoPowerOffDevice { SupportsAutoPowerOff: true }, _settings.RuntimeAutoPowerOffMinutes,
+            HyperXDeviceManager.DisplayMode(_settings.GetMonitoringMode(_settings.SelectedDevice), _device),
+            connected && !_isCharging ? BatteryRemainingTimeFormatter.Format(remaining, _settings.Language) : null);
+        if (_lastStatus == status) return;
+        UpdateNotifyIconTooltip(status);
+        if (_trayMenu is { Visible: true })
+            _trayMenu.UpdateDevice(_device, _isCharging, remaining);
+        _lastStatus = status;
     }
 
-    private void UpdateNotifyIconTooltip()
+    private void UpdateNotifyIconTooltip(TrayStatus snapshot)
     {
-        bool selected = !string.IsNullOrWhiteSpace(_settings.SelectedDevice);
-        string model = HyperXDeviceManager.GetSelectionModelName(_settings.SelectedDevice);
+        bool selected = !string.IsNullOrWhiteSpace(snapshot.Selection);
+        string model = HyperXDeviceManager.GetSelectionModelName(snapshot.Selection);
         string deviceName = selected
             ? Localization.DeviceDisplayName(model, _settings.Language)
             : L("UnknownHeadphones");
-        bool connected = selected && _device?.IsConnected == true &&
-            _device.Battery is >= 0 and <= 100;
+        bool connected = selected && snapshot.Connected;
         string batteryValue = L("SidebarWaiting");
         string? shortBatteryValue = null;
         if (connected)
         {
-            int percent = Math.Clamp(_device!.Battery, 0, 100);
-            shortBatteryValue = _isCharging ? $"{percent}% {L("TrayCharging")}" : $"{percent}%";
-            string? remaining = _isCharging ? null : BatteryRemainingTimeFormatter.Format(
-                GetCurrentBatteryRemainingTime(), _settings.Language);
+            int percent = snapshot.Battery;
+            shortBatteryValue = snapshot.Charging ? $"{percent}% {L("TrayCharging")}" : $"{percent}%";
+            string? remaining = snapshot.Remaining;
             batteryValue = remaining == null ? shortBatteryValue : $"{percent}% ({remaining})";
         }
         string status = !selected ? L("SidebarUnknown") : connected ? L("Connected") : L("Disconnected");
-        List<string> lines = new()
+        List<string> lines = new(6)
         {
             ApplicationRuntime.TestIndicator + deviceName,
             status
@@ -694,28 +643,27 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
             HyperXDeviceManager.SupportsMicrophoneMuteMonitoring(model, _device);
         if (microphoneSupported)
         {
-            bool known = connected && _device!.IsMicrophoneMuteStateKnown;
-            string microphoneValue = known
-                ? (_device!.IsMicrophoneMuted ? L("MicrophoneMuted") : L("MicrophoneOpen"))
+            string microphoneValue = snapshot.Known
+                ? (snapshot.Muted ? L("MicrophoneMuted") : L("MicrophoneOpen"))
                 : L("SidebarWaiting");
             lines.Add($"{L("SidebarMicrophone")}: {microphoneValue}");
         }
         bool powerOffSupported = connected &&
             HyperXDeviceManager.SupportsAutoPowerOff(model) &&
-            (!connected || _device is IAutoPowerOffDevice { SupportsAutoPowerOff: true });
+            snapshot.PowerOff;
         if (powerOffSupported)
         {
-            string offValue = !connected ? L("SidebarWaiting") : _settings.RuntimeAutoPowerOffMinutes switch
+            string offValue = snapshot.Minutes switch
             {
                 0 => L("AutoPowerOffNever"),
-                10 or 20 or 30 => $"{_settings.RuntimeAutoPowerOffMinutes} min",
+                10 or 20 or 30 => $"{snapshot.Minutes} min",
                 _ => L("SidebarWaiting")
             };
             lines.Add($"{L("SidebarAutoPowerOff")}: {offValue}");
         }
         if (selected)
         {
-            string mode = L(_settings.GetMonitoringMode(model) == DeviceMonitoringMode.ListenOnly
+            string mode = L(snapshot.Mode == DeviceMonitoringMode.ListenOnly
                 ? "MonitoringModeListenOnly" : "MonitoringModePolling");
             lines.Add($"{L("SidebarMonitoringMode")}: {mode}");
         }
@@ -736,7 +684,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         }
         if (tooltip.Length > NotifyIconMaximumTextLength)
             tooltip = tooltip[..NotifyIconMaximumTextLength];
-        _notifyIcon.Text = tooltip;
+        if (_notifyIcon.Text != tooltip) _notifyIcon.Text = tooltip;
     }
 
     private void UpdateBatteryRemainingTimeState()
@@ -753,12 +701,11 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
             connected && !isBluetooth,
             _isCharging);
 
-        if (historyChanged)
+        if (historyChanged && !InstallationGate.MonitorOnly)
         {
             try
             {
-                _settingsManager.SaveBatteryHistory(
-                    _batteryRemainingTimeEstimator.CreateHistorySnapshot());
+                _batteryRemainingTimeEstimator.SaveHistory(_settingsManager);
             }
             catch (Exception ex)
             {
@@ -767,8 +714,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
             }
         }
 
-        _settingsForm?.SetBatteryRemainingTime(
-            GetCurrentBatteryRemainingTime());
+        _settingsForm?.SetBatteryStatus(_isCharging, GetCurrentBatteryRemainingTime());
     }
 
     private TimeSpan? GetCurrentBatteryRemainingTime() =>
@@ -780,182 +726,127 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
                 _device?.IsConnected == true,
                 _isCharging);
 
-    private static string NormalizeDeviceName(string value) =>
-        HyperXDeviceManager.NormalizeSupportedDeviceName(value);
-
-    private bool ShouldRunBlinkTimer() =>
-        _settings.BlinkOnCriticalBattery ||
-        (_settings.ShowMicrophoneMuteInSystray &&
-            _device?.SupportsMicrophoneMuteMonitoring == true);
-
-    private void RestartBlinkTimer()
+    private void RefreshTrayAppearance()
     {
-        _blinkTimer?.Stop();
-        _blinkTimer?.Dispose();
-        _blinkTimer = null;
-        _blinkState = false;
-
-        if (!ShouldRunBlinkTimer())
-            return;
-
-        _blinkTimer = new System.Windows.Forms.Timer { Interval = 600 };
-        _blinkTimer.Tick += (_, _) =>
-        {
-            bool microphoneMuteBlink = ShouldShowMicrophoneMuteIcon();
-            bool criticalBatteryBlink =
-                !microphoneMuteBlink &&
-                _settings.BlinkOnCriticalBattery &&
-                IsCriticalBattery();
-
-            if (!microphoneMuteBlink && !criticalBatteryBlink)
-            {
-                if (_blinkState)
-                {
-                    _blinkState = false;
-                    UpdateTrayIcon();
-                }
-
-                return;
-            }
-
-            _blinkState = !_blinkState;
-            UpdateTrayIcon();
-        };
-        _blinkTimer.Start();
+        int pixels = GetTrayIconPixelSize();
+        bool dark = GetEffectiveTheme() == AppTheme.Dark;
+        if (pixels == _trayPixels && dark == _trayDark) return;
+        _trayPixels = pixels;
+        _trayDark = dark;
+        _currentFrame = _alternateFrame = null;
+        _alternateIcon?.Dispose();
+        _alternateIcon = null;
     }
+
+    private void BlinkTick(object? sender, EventArgs e)
+    {
+        _blinkState = !_blinkState;
+        UpdateTrayIcon();
+    }
+
     private void UpdateTrayIcon()
     {
-        Icon? baseIcon = null;
-        Icon? newIcon = null;
+        if (_trayPixels == 0) RefreshTrayAppearance();
+        bool connected = _device?.IsConnected == true && !string.IsNullOrWhiteSpace(_settings.SelectedDevice);
+        int battery = connected ? _device!.Battery : -1;
+        bool charging = _isCharging && connected && battery >= 0;
+        bool indicator = _settings.DisplayMode == BatteryDisplayMode.BatteryIndicator;
+        bool mute = ShouldShowMicrophoneMuteIcon();
+        // Static and charging-indicator icons already show the critical alternate frame.
+        bool blink = mute || (_settings.BlinkOnCriticalBattery && battery >= 0 &&
+            battery <= _settings.CriticalBatteryPercent &&
+            _settings.DisplayMode != BatteryDisplayMode.StaticIcon && !(indicator && charging));
+        if (blink && _blinkTimer == null)
+        {
+            _blinkTimer = new System.Windows.Forms.Timer { Interval = 600 };
+            _blinkTimer.Tick += BlinkTick;
+            _blinkTimer.Start();
+        }
+        else if (!blink && _blinkTimer != null)
+        {
+            _blinkTimer.Dispose();
+            _blinkTimer = null;
+            _blinkState = false;
+        }
 
+        TrayFrame frame;
+        if (_blinkState && mute)
+            frame = new(MicrophoneMuteIconFileSuffix, 0, false);
+        else if (battery is < 0 or > 100)
+            frame = new(DisconnectedIconFileSuffix, 0, false);
+        else if (_blinkState || _settings.DisplayMode == BatteryDisplayMode.StaticIcon)
+            frame = new(".ico", 0, charging, charging && _settings.DisplayMode == BatteryDisplayMode.Advanced
+                ? _settings.AdvancedDisplayMode : null);
+        else if (indicator)
+            frame = new(charging ? "_charging.ico" : battery switch
+            {
+                >= 50 => "_green.ico",
+                >= 30 => "_yellow.ico",
+                >= 15 => "_orange.ico",
+                _ => "_red.ico"
+            }, 0, false);
+        else
+            frame = new(null, battery, charging, _settings.AdvancedDisplayMode, GetBatteryColor(battery));
+
+        // Keep just the displayed icon and the opposite phase while blinking.
+        if (!blink)
+        {
+            _alternateIcon?.Dispose();
+            _alternateIcon = null;
+            _alternateFrame = null;
+        }
+        if (_currentFrame == frame) return;
+        Icon? next = null;
         try
         {
-            bool microphoneMuteBlink = ShouldShowMicrophoneMuteIcon();
-            bool microphoneMutePhase = microphoneMuteBlink && _blinkState;
-            bool criticalBlinkPhase =
-                !microphoneMuteBlink &&
-                _settings.BlinkOnCriticalBattery &&
-                _blinkState &&
-                IsCriticalBattery();
-
-            if (microphoneMutePhase)
+            if (_alternateFrame == frame)
             {
-                newIcon = CreateMicrophoneMuteIcon();
+                next = _alternateIcon;
+                _alternateIcon = null;
+                _alternateFrame = null;
             }
             else
             {
-                baseIcon = criticalBlinkPhase
-                    ? CreateThemeIcon()
-                    : CreateTrayIcon();
+                next = CreateTrayIcon(frame);
             }
-
-            if (newIcon == null &&
-                _isCharging &&
-                _device?.IsConnected == true &&
-                _device.Battery >= 0)
+            _notifyIcon.Icon = next;
+            _alternateIcon?.Dispose();
+            if (blink)
             {
-                if (_settings.DisplayMode == BatteryDisplayMode.BatteryIndicator)
-                {
-                    baseIcon!.Dispose();
-                    baseIcon = null;
-                    newIcon = CreateChargingIcon();
-                }
-                else
-                {
-                    newIcon = CreateChargingOverlayIcon(baseIcon!);
-                    baseIcon!.Dispose();
-                    baseIcon = null;
-                }
+                _alternateIcon = _currentApplicationIcon;
+                _alternateFrame = _currentFrame;
             }
-
-            if (newIcon == null)
-            {
-                newIcon = baseIcon;
-                baseIcon = null;
-            }
-
-            Icon? oldIcon = _currentApplicationIcon;
-
-            _currentApplicationIcon = newIcon;
-            _notifyIcon.Icon = newIcon;
-
-            oldIcon?.Dispose();
+            else
+                _currentApplicationIcon?.Dispose();
+            _currentApplicationIcon = next;
+            _currentFrame = frame;
         }
         catch
         {
-            newIcon?.Dispose();
-        }
-        finally
-        {
-            baseIcon?.Dispose();
+            next?.Dispose();
         }
     }
 
-    private bool IsCriticalBattery() =>
-        _device != null &&
-        _device.IsConnected &&
-        _device.Battery >= 0 &&
-        _device.Battery <= _settings.CriticalBatteryPercent;
-
-    private Icon CreateTrayIcon()
+    private Icon CreateTrayIcon(TrayFrame frame)
     {
-        bool connected =
-            !string.IsNullOrWhiteSpace(_settings.SelectedDevice) &&
-            _device?.IsConnected == true &&
-            _device.Battery >= 0 &&
-            _device.Battery <= 100;
-
-        if (!connected)
-            return CreateDisconnectedIcon();
-
-        int battery = _device!.Battery;
-        Color batteryColor = GetBatteryColor(battery);
-
-        if (_settings.DisplayMode == BatteryDisplayMode.StaticIcon)
-            return CreateThemeIcon();
-
-        if (_settings.DisplayMode == BatteryDisplayMode.BatteryIndicator)
-            return CreateBatteryIndicatorIcon(battery);
-
-        return _settings.AdvancedDisplayMode switch
+        Icon icon;
+        if (frame.Suffix != null)
+            icon = LoadIconFile(GetThemePrefix() + frame.Suffix);
+        else
         {
-            AdvancedDisplayMode.BatteryGradient =>
-                CreateRenderedIcon(
-                    batteryColor,
-                    null,
-                    colorizeHeadset: true),
-
-            AdvancedDisplayMode.BatteryIndicator =>
-                CreateRenderedIcon(
-                    batteryColor,
-                    battery,
-                    colorizeHeadset: false),
-
-            AdvancedDisplayMode.PercentageText =>
-                CreatePercentageOverlayIcon(
-                    battery,
-                    connected),
-
-            _ =>
-                CreateThemeIcon()
-        };
+            int battery = frame.Battery;
+            Color color = frame.Color;
+            icon = frame.Advanced switch
+            {
+                AdvancedDisplayMode.BatteryGradient => CreateRenderedIcon(color, null, true),
+                AdvancedDisplayMode.BatteryIndicator => CreateRenderedIcon(color, battery, false),
+                AdvancedDisplayMode.PercentageText => CreatePercentageOverlayIcon(battery, color),
+                _ => LoadIconFile(GetThemePrefix() + ".ico")
+            };
+        }
+        if (!frame.Overlay) return icon;
+        using (icon) return CreateChargingOverlayIcon(icon, frame.Advanced);
     }
-
-    private Icon CreateBatteryIndicatorIcon(int battery)
-    {
-        string suffix = battery switch
-        {
-            >= 50 => "green",
-            >= 30 => "yellow",
-            >= 15 => "orange",
-            _ => "red"
-        };
-
-        return LoadIconFile($"{GetThemePrefix()}_{suffix}.ico");
-    }
-
-    private Icon CreateChargingIcon() =>
-        LoadIconFile($"{GetThemePrefix()}_charging.ico");
 
     private bool ShouldShowMicrophoneMuteIcon() =>
         _settings.ShowMicrophoneMuteInSystray &&
@@ -964,11 +855,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         _device.IsMicrophoneMuteStateKnown &&
         _device.SupportsMicrophoneMuteMonitoring;
 
-    private Icon CreateMicrophoneMuteIcon() =>
-        LoadIconFile($"{GetThemePrefix()}{MicrophoneMuteIconFileSuffix}");
-
-    private string GetThemePrefix() =>
-        GetEffectiveTheme() == AppTheme.Dark ? "dark" : "light";
+    private string GetThemePrefix() => _trayDark ? "dark" : "light";
 
     // Use the DPI of the Windows notification-area taskbar, not the Settings
     // window (which may be on another monitor with a different scale factor).
@@ -998,9 +885,10 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
     [DllImport("user32.dll", EntryPoint = "GetSystemMetricsForDpi")]
     private static extern int GetSystemMetricsForDpiNative(int index, uint dpi);
 
-    private static int GetSourceIconSize(int targetPixels)
+    internal static int GetSourceIconSize(int targetPixels)
     {
-        foreach (int nativeSize in new[] { 16, 24, 32, 48, 64, 128, 256 })
+        ReadOnlySpan<int> sizes = [16, 24, 32, 48, 64, 128, 256];
+        foreach (int nativeSize in sizes)
             if (targetPixels <= nativeSize)
                 return nativeSize;
         return 256;
@@ -1009,12 +897,12 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
     private Icon LoadIconFile(string fileName, int? sourceSize = null)
     {
         string path = AssetPaths.GetThemeIconPath(
-            GetEffectiveTheme() == AppTheme.Dark, fileName);
+            _trayDark, fileName);
         try
         {
             if (File.Exists(path))
             {
-                int pixels = sourceSize ?? GetTrayIconPixelSize();
+                int pixels = sourceSize ?? _trayPixels;
                 return new Icon(path, new Size(pixels, pixels));
             }
         }
@@ -1036,19 +924,28 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
     // enlarge a 16x16 bitmap when Windows' taskbar DPI needs 20/24/32+ px.
     private static Bitmap RasterizeIcon(Icon source, int outputPixels)
     {
-        using Icon native = new(source, new Size(
-            GetSourceIconSize(outputPixels), GetSourceIconSize(outputPixels)));
-        using Bitmap nativeBitmap = native.ToBitmap();
+        int size = GetSourceIconSize(outputPixels);
+        using Icon? native = source.Width == size && source.Height == size
+            ? null : new Icon(source, new Size(size, size));
+        using Bitmap nativeBitmap = (native ?? source).ToBitmap();
         Bitmap bitmap = new(outputPixels, outputPixels, PixelFormat.Format32bppArgb);
-        using Graphics graphics = Graphics.FromImage(bitmap);
-        ConfigureTrayGraphics(graphics);
-        graphics.CompositingMode = CompositingMode.SourceCopy;
-        graphics.Clear(Color.Transparent);
-        graphics.DrawImage(nativeBitmap,
-            new Rectangle(0, 0, outputPixels, outputPixels),
-            new Rectangle(0, 0, nativeBitmap.Width, nativeBitmap.Height),
-            GraphicsUnit.Pixel);
-        return bitmap;
+        try
+        {
+            using Graphics graphics = Graphics.FromImage(bitmap);
+            ConfigureTrayGraphics(graphics);
+            graphics.CompositingMode = CompositingMode.SourceCopy;
+            graphics.Clear(Color.Transparent);
+            graphics.DrawImage(nativeBitmap,
+                new Rectangle(0, 0, outputPixels, outputPixels),
+                new Rectangle(0, 0, nativeBitmap.Width, nativeBitmap.Height),
+                GraphicsUnit.Pixel);
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
     }
 
     private Bitmap RenderThemeBitmap(int pixels)
@@ -1057,9 +954,9 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         return RasterizeIcon(source, pixels);
     }
 
-    private Icon CreateChargingOverlayIcon(Icon baseIcon)
+    private Icon CreateChargingOverlayIcon(Icon baseIcon, AdvancedDisplayMode? mode)
     {
-        int pixels = GetTrayIconPixelSize();
+        int pixels = _trayPixels;
         using Bitmap bitmap = new(pixels, pixels, PixelFormat.Format32bppArgb);
         using Graphics graphics = Graphics.FromImage(bitmap);
         ConfigureTrayGraphics(graphics);
@@ -1070,17 +967,13 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         graphics.ScaleTransform(pixels / 16f, pixels / 16f);
         graphics.DrawImage(iconBitmap, 0, 0, 16, 16);
 
-        if (_settings.DisplayMode == BatteryDisplayMode.Advanced &&
-            _settings.AdvancedDisplayMode == AdvancedDisplayMode.BatteryIndicator)
-            DrawChargingBoltInsideBattery(graphics);
-        else if (_settings.DisplayMode == BatteryDisplayMode.Advanced &&
-            _settings.AdvancedDisplayMode == AdvancedDisplayMode.PercentageText)
-            DrawChargingBoltAfterPercentage(graphics);
-        else if (_settings.DisplayMode == BatteryDisplayMode.Advanced &&
-            _settings.AdvancedDisplayMode == AdvancedDisplayMode.BatteryGradient)
-            DrawChargingBoltCentered(graphics);
-        else
-            DrawChargingBoltOnRight(graphics);
+        switch (mode)
+        {
+            case AdvancedDisplayMode.BatteryIndicator: DrawChargingBoltInsideBattery(graphics); break;
+            case AdvancedDisplayMode.PercentageText: DrawChargingBoltAfterPercentage(graphics); break;
+            case AdvancedDisplayMode.BatteryGradient: DrawChargingBoltCentered(graphics); break;
+            default: DrawChargingBoltOnRight(graphics); break;
+        }
 
         graphics.ResetTransform();
         return BitmapToIcon(bitmap);
@@ -1230,15 +1123,9 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
 		graphics.FillPath(chargingBrush, innerPath);
 	}
 
-    private Icon CreateDisconnectedIcon() =>
-        LoadIconFile($"{GetThemePrefix()}{DisconnectedIconFileSuffix}");
-
-    private Icon CreateThemeIcon() =>
-        LoadIconFile($"{GetThemePrefix()}.ico");
-
     private Icon CreateRenderedIcon(Color batteryColor, int? battery, bool colorizeHeadset)
     {
-        int pixels = GetTrayIconPixelSize();
+        int pixels = _trayPixels;
         if (colorizeHeadset && !battery.HasValue)
         {
             using Bitmap headset = RenderThemeBitmap(pixels);
@@ -1269,9 +1156,9 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         return BitmapToIcon(composite);
     }
 
-    private Icon CreatePercentageOverlayIcon(int battery, bool connected)
+    private Icon CreatePercentageOverlayIcon(int battery, Color textColor)
     {
-        int pixels = GetTrayIconPixelSize();
+        int pixels = _trayPixels;
         using Bitmap bitmap = new(pixels, pixels, PixelFormat.Format32bppArgb);
         using Graphics graphics = Graphics.FromImage(bitmap);
         ConfigureTrayGraphics(graphics);
@@ -1280,7 +1167,6 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         graphics.ScaleTransform(pixels / 16f, pixels / 16f);
         graphics.DrawImage(iconBitmap, -1, -1, 18, 18);
 
-        Color textColor = connected ? GetBatteryColor(battery) : Color.Red;
         using Font font = new("Segoe UI", 5.5f, FontStyle.Bold, GraphicsUnit.Point);
         string text = $"{battery}%";
         SizeF size = graphics.MeasureString(text, font);
@@ -1288,7 +1174,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         const float backgroundHeight = 8f;
         float backgroundX = (16f - backgroundWidth) / 2f;
         float backgroundY = (16f - backgroundHeight) / 2f;
-        Color backgroundColor = GetEffectiveTheme() == AppTheme.Dark
+        Color backgroundColor = _trayDark
             ? Color.FromArgb(205, 20, 20, 22) : Color.FromArgb(215, 245, 245, 245);
         using SolidBrush backgroundBrush = new(backgroundColor);
         using GraphicsPath backgroundPath = new();
@@ -1305,7 +1191,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         graphics.FillPath(backgroundBrush, backgroundPath);
         float x = backgroundX + (backgroundWidth - size.Width) / 2f;
         float y = backgroundY + (backgroundHeight - size.Height) / 2f - 0.8f;
-        using SolidBrush outlineBrush = new(GetEffectiveTheme() == AppTheme.Dark
+        using SolidBrush outlineBrush = new(_trayDark
             ? Color.Black : Color.White);
         graphics.DrawString(text, font, outlineBrush, x - 0.7f, y);
         graphics.DrawString(text, font, outlineBrush, x + 0.7f, y);
@@ -1327,7 +1213,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         Color fillColor)
     {
         Color outlineColor =
-            GetEffectiveTheme() == AppTheme.Dark
+            _trayDark
                 ? Color.FromArgb(248, 248, 248)
                 : Color.FromArgb(70, 70, 70);
 
@@ -1366,13 +1252,14 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
         // This is deliberately not transparent: the tray background must
         // never show through the empty charge area.
         Color emptyColor =
-            GetEffectiveTheme() == AppTheme.Dark
+            _trayDark
                 ? Color.FromArgb(38, 38, 40)
                 : Color.FromArgb(55, 55, 58);
 
+        using var empty = new SolidBrush(emptyColor);
         FillRoundedRectangle(
             graphics,
-            new SolidBrush(emptyColor),
+            empty,
             x + 1.2f,
             y + 3.2f,
             width - 2.4f,
@@ -1460,10 +1347,8 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
     {
         battery = Math.Clamp(battery, 0, 100);
 
-        List<BatteryColorSettings> colors = _settings.BatteryColors
-            .Where(c => c != null)
-            .OrderByDescending(c => c.MinimumPercent)
-            .ToList();
+        // Both profile normalization and the validated editor keep thresholds descending.
+        var colors = _settings.BatteryColors;
 
         if (colors.Count == 0)
             return Color.LimeGreen;
@@ -1514,18 +1399,19 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
             (int)Math.Round(first.G + (second.G - first.G) * t),
             (int)Math.Round(first.B + (second.B - first.B) * t));
     }
-    private async Task<bool> InstallDownloadedUpdateAsync()
+    private async Task<bool> InstallDownloadedUpdateAsync(UpdateSnapshot selection)
     {
-        if (!ApplicationRuntime.CanInstallUpdates)
+        if (InstallationGate.MonitorOnly || !ApplicationRuntime.CanInstallUpdates)
             return false;
 
-        VerifiedInstaller? installer = await _updateCoordinator.PrepareInstallationAsync();
-        if (installer is null || !await UpdateInstallerLauncher.TryStartAsync(installer))
+        try { InstallationGate.Verify(ApplicationRuntime.UserDataDirectory); }
+        catch (InstallationGate.Blocked) { return false; }
+        VerifiedInstaller? installer = await _updateCoordinator.PrepareInstallationAsync(selection);
+        if (installer is null || !await UpdateInstallerLauncher.TryStartAsync(installer, () => _updateCoordinator.IsCurrent(selection)))
             return false;
 
         // The launcher verifies the installer again after this process has exited.
         // ExitThreadCore disposes the updater, forms, tray icons, timers and HID.
-        _updateCoordinator.ClearInstallationFailure();
         ExitThread();
         return true;
     }
@@ -1535,7 +1421,8 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
     protected override void ExitThreadCore()
     {
         BetaDiagnostics.DetailedCaptureTransitioned -= OnDetailedCaptureTransitioned;
-        Application.Idle -= ResumeDetailedCaptureOnStartup;
+        Application.Idle -= CheckCaptureOnStartup;
+        Application.Idle -= Application_Idle;
         UpdateNotificationService.OpenAboutRequested -= OnUpdateToastActivated;
         _toastActivationDispatcher.Dispose();
         _updateCoordinator.Dispose();
@@ -1561,7 +1448,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
 
         DisposeDeviceMonitor();
         _notificationService.ResetState();
-        _deviceManager.Dispose();
+        _alternateIcon?.Dispose();
         base.ExitThreadCore();
     }
 }

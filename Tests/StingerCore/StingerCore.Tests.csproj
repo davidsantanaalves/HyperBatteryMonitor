@@ -11,6 +11,10 @@
   <ItemGroup>
     <Compile Include="..\..\Devices\CloudStingerCoreWirelessDevice.cs" Link="Production\CloudStingerCoreWirelessDevice.cs" />
     <Compile Include="..\..\Devices\Cloud3WirelessDevice.cs" Link="Production\Cloud3WirelessDevice.cs" />
+    <Compile Include="..\..\Devices\Cloud3WirelessAlternateReceiverDevice.cs" Link="Production\Cloud3WirelessAlternateReceiverDevice.cs" />
+    <Compile Include="..\..\Devices\Cloud2CoreWirelessDevice.cs" Link="Production\Cloud2CoreWirelessDevice.cs" />
+    <Compile Include="..\..\Devices\BluetoothBatteryDevice.cs" Link="Production\BluetoothBatteryDevice.cs" />
+    <Compile Include="..\..\Devices\BluetoothFallbackDevice.cs" Link="Production\BluetoothFallbackDevice.cs" />
     <Compile Include="..\..\Devices\HyperXBatteryDeviceBase.cs" Link="Production\HyperXBatteryDeviceBase.cs" />
     <Compile Include="..\..\Devices\ReceiverAwareDevice.cs" Link="Production\ReceiverAwareDevice.cs" />
     <Compile Include="..\..\Devices\IHyperXDevice.cs" Link="Production\IHyperXDevice.cs" />

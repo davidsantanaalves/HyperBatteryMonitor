@@ -209,11 +209,18 @@ public sealed class BatteryRemainingTimeEstimator
         }
     }
 
+    internal void SaveHistory(SettingsManager manager)
+    {
+        lock (_sync) manager.SaveBatteryHistory(_history);
+    }
+
     public BatteryHistoryData CreateHistorySnapshot()
     {
         lock (_sync)
         {
             BatteryHistoryData snapshot = BatteryHistoryData.CreateCurrent();
+            snapshot.Revision = _history.Revision;
+            snapshot.MissingPath = _history.MissingPath;
 
             foreach ((string device, List<BatteryDischargeSample> samples) in _history.Devices)
             {
@@ -295,7 +302,7 @@ public sealed class BatteryRemainingTimeEstimator
         _sessionValidatedDropPercent = 0;
     }
 
-    private static bool IsPlausibleSample(
+    internal static bool IsPlausibleSample(
         int dropPercent,
         double elapsedSeconds,
         double nominalBatteryLifeHours)

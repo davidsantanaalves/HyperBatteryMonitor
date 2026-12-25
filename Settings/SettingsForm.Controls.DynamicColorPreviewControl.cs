@@ -18,10 +18,8 @@ public sealed partial class SettingsForm : Form
         private readonly List<BatteryColorSettings> _colors;
         private readonly ToggleSwitchControl _gradientToggle;
         private readonly CriticalBatteryNumericControl _gradientStep;
-        private Bitmap? _darkIcon;
-        private Bitmap? _lightIcon;
-        private Bitmap? _darkCharging;
-        private Bitmap? _lightCharging;
+        private Bitmap? _normal, _charging;
+        private int _iconSize;
 
         public DynamicColorPreviewControl(
             bool dark,
@@ -44,7 +42,6 @@ public sealed partial class SettingsForm : Form
                 ControlStyles.ResizeRedraw,
                 true);
             BackColor = Color.Transparent;
-            LoadBitmaps();
         }
 
         public void RefreshPreview() => Invalidate();
@@ -82,10 +79,16 @@ public sealed partial class SettingsForm : Form
                 Localization.Get("BatteryPreviewCharging", _language)
             };
 
-            Bitmap? charging = _dark ? _darkCharging : _lightCharging;
-            Bitmap? normal = _dark ? _darkIcon : _lightIcon;
-
             int iconSize = ScaleLogical(PreviewIconLogicalSize);
+            if (_iconSize != iconSize)
+            {
+                _normal?.Dispose();
+                _charging?.Dispose();
+                _iconSize = iconSize;
+                _normal = LoadPreviewIcon(_dark, iconSize, "");
+                _charging = LoadPreviewIcon(_dark, iconSize, "_charging");
+            }
+            using Font font = new("Segoe UI", 7.2f);
             int labelTop = iconSize + ScaleLogical(PreviewLabelTopGapLogical);
             int labelHeight = Math.Max(ScaleLogical(PreviewLabelLogicalHeight), Height - labelTop);
             float slotWidth = Math.Max(1f, Width / (float)samples.Length);
@@ -97,14 +100,13 @@ public sealed partial class SettingsForm : Form
 
                 if (i == samples.Length - 1)
                 {
-                    if (charging != null)
-                        e.Graphics.DrawImage(charging, iconRect);
+                    if (_charging != null)
+                        e.Graphics.DrawImage(_charging, iconRect);
                 }
-                else if (normal != null)
+                else if (_normal != null)
                 {
                     Color color = GetBatteryColor(samples[i], sorted);
-                    using Bitmap tinted = Colorize(normal, color);
-                    e.Graphics.DrawImage(tinted, iconRect);
+                    DrawTinted(e.Graphics, _normal, iconRect, color);
                 }
 
                 Rectangle labelRect = new(
@@ -112,7 +114,6 @@ public sealed partial class SettingsForm : Form
                     labelTop,
                     (int)Math.Ceiling(slotWidth),
                     Math.Max(1, labelHeight));
-                using Font font = new("Segoe UI", 7.2f);
                 TextRenderer.DrawText(
                     e.Graphics,
                     labels[i],
@@ -178,54 +179,12 @@ public sealed partial class SettingsForm : Form
             return Color.FromArgb(255, r, g, b);
         }
 
-        private static Bitmap Colorize(Bitmap source, Color color)
-        {
-            Bitmap result = new(source.Width, source.Height, PixelFormat.Format32bppArgb);
-            for (int y = 0; y < source.Height; y++)
-            {
-                for (int x = 0; x < source.Width; x++)
-                {
-                    Color pixel = source.GetPixel(x, y);
-                    result.SetPixel(x, y, Color.FromArgb(pixel.A, color.R, color.G, color.B));
-                }
-            }
-            return result;
-        }
-
-        private void LoadBitmaps()
-        {
-            _darkIcon = LoadIcon(true, "dark.ico");
-            _lightIcon = LoadIcon(false, "light.ico");
-            _darkCharging = LoadIcon(true, "dark_charging.ico");
-            _lightCharging = LoadIcon(false, "light_charging.ico");
-        }
-
-        private static Bitmap? LoadIcon(bool darkMode, string file)
-        {
-            try
-            {
-                string path = AssetPaths.GetThemeIconPath(darkMode, file);
-                if (!File.Exists(path))
-                    return null;
-
-                using Icon icon = new(path);
-                using Bitmap bitmap = icon.ToBitmap();
-                return new Bitmap(bitmap);
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                _darkIcon?.Dispose();
-                _lightIcon?.Dispose();
-                _darkCharging?.Dispose();
-                _lightCharging?.Dispose();
+                _normal?.Dispose();
+                _charging?.Dispose();
             }
 
             base.Dispose(disposing);

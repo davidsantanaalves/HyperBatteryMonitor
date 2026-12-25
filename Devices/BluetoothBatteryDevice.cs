@@ -11,7 +11,7 @@ internal sealed class BluetoothBatteryDevice : IHyperXDevice
 {
     private readonly string _model;
     private readonly object _sync = new();
-    private readonly CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource? _session;
     private readonly SemaphoreSlim _queryLock = new(1, 1);
     private Task<int?>? _initialRead;
     private DateTime _lastReadUtc;
@@ -52,26 +52,37 @@ internal sealed class BluetoothBatteryDevice : IHyperXDevice
             if (_connected) return true;
             if (_initialRead == null)
             {
-                _initialRead = Task.Run(() => BluetoothBatteryProbe.ReadBatteryAsync(_model, _lifetime.Token));
+                _session = new CancellationTokenSource();
+                _lastReadUtc = DateTime.UtcNow;
+                _initialRead = DiscoverAsync(_session.Token);
+            }
+            if (!_initialRead.IsCompleted)
+            {
+                if (DateTime.UtcNow - _lastReadUtc >= TimeSpan.FromSeconds(CachedBatterySeconds))
+                    Disconnect();
                 return false;
             }
-            if (!_initialRead.IsCompleted) return false;
-            try
-            {
-                int? percent = _initialRead.GetAwaiter().GetResult();
-                if (percent is >= 0 and <= 100)
-                {
-                    _battery = percent.Value;
-                    _connected = true;
-                    _lastReadUtc = DateTime.UtcNow;
-                }
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"Bluetooth battery discovery for '{_model}' failed: {ex.Message}");
-            }
+            int? percent = _initialRead.Result;
             _initialRead = null;
+            if (percent is >= 0 and <= 100 &&
+                DateTime.UtcNow - _lastReadUtc < TimeSpan.FromSeconds(CachedBatterySeconds))
+            {
+                _battery = percent.Value;
+                _connected = true;
+            }
+            else Disconnect();
             return _connected;
+        }
+    }
+
+    private async Task<int?> DiscoverAsync(CancellationToken token)
+    {
+        try { return await BluetoothBatteryProbe.ReadBatteryAsync(_model, token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return null; }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Bluetooth battery discovery for '{_model}' failed: {ex.Message}");
+            return null;
         }
     }
 
@@ -80,6 +91,10 @@ internal sealed class BluetoothBatteryDevice : IHyperXDevice
         lock (_sync)
         {
             _connected = false;
+            _initialRead = null;
+            _session?.Cancel();
+            _session?.Dispose();
+            _session = null;
             _battery = -1;
             _lastReadUtc = DateTime.MinValue;
         }
@@ -87,28 +102,35 @@ internal sealed class BluetoothBatteryDevice : IHyperXDevice
 
     public async Task<int?> QueryBatteryAsync(CancellationToken cancellationToken = default)
     {
-        if (!_connected || _disposed) return null;
-        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        CancellationToken session;
+        lock (_sync)
+        {
+            if (!_connected || _disposed || _session == null) return null;
+            if (DateTime.UtcNow - _lastReadUtc < TimeSpan.FromSeconds(CachedBatterySeconds))
+                return _battery;
+            session = _session.Token;
+        }
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session);
         await _queryLock.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            if (_disposed || !_connected) return null;
+            if (session.IsCancellationRequested) return null;
             if (DateTime.UtcNow - _lastReadUtc < TimeSpan.FromSeconds(CachedBatterySeconds))
                 return _battery;
 
-            int? percent = await BluetoothBatteryProbe.ReadBatteryAsync(_model, linked.Token).ConfigureAwait(false);
-            if (_disposed || !_connected || percent is not (>= 0 and <= 100))
-                return null;
-            bool changed = _battery != percent.Value;
-            _battery = percent.Value;
-            _lastReadUtc = DateTime.UtcNow;
+            int? percent = await DiscoverAsync(linked.Token).ConfigureAwait(false);
+            bool changed;
+            lock (_sync)
+            {
+                if (linked.IsCancellationRequested || percent is not (>= 0 and <= 100))
+                    return null;
+                changed = _battery != percent.Value;
+                _battery = percent.Value;
+                _lastReadUtc = DateTime.UtcNow;
+            }
             if (changed)
                 BatteryChanged?.Invoke(this, percent.Value);
             return percent;
-        }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            return null;
         }
         finally
         {
@@ -126,9 +148,6 @@ internal sealed class BluetoothBatteryDevice : IHyperXDevice
     {
         if (_disposed) return;
         _disposed = true;
-        _lifetime.Cancel();
         Disconnect();
-        // An asynchronous Windows API operation might still be completing;
-        // avoid disposing the cancellation source/semaphore while it is in use.
     }
 }
