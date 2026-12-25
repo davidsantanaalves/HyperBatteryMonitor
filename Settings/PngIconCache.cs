@@ -13,12 +13,12 @@ internal sealed class PngIconCache : IDisposable
     private readonly Dictionary<AssetSizeCacheKey, int[]> _assetSizes = new();
     private bool _disposed;
 
-    public Bitmap Get(string iconKey, bool darkMode, int sizePx, int dpi = LogicalDpi)
+    private Bitmap Get(string iconKey, bool darkMode, int sizePx)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         int requestedSize = Math.Max(1, sizePx);
-        BitmapCacheKey cacheKey = new(iconKey, darkMode, requestedSize, Math.Max(1, dpi));
+        BitmapCacheKey cacheKey = new(iconKey, darkMode, requestedSize);
         if (_bitmaps.TryGetValue(cacheKey, out Bitmap? bitmap))
             return bitmap;
 
@@ -28,16 +28,24 @@ internal sealed class PngIconCache : IDisposable
 
         using Bitmap source = new(filePath);
         bitmap = new Bitmap(source.Width, source.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using (Graphics graphics = Graphics.FromImage(bitmap))
+        try
         {
-            graphics.CompositingMode = CompositingMode.SourceCopy;
-            graphics.Clear(Color.Transparent);
-            graphics.CompositingMode = CompositingMode.SourceOver;
-            graphics.DrawImageUnscaled(source, 0, 0);
-        }
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.CompositingMode = CompositingMode.SourceCopy;
+                graphics.Clear(Color.Transparent);
+                graphics.CompositingMode = CompositingMode.SourceOver;
+                graphics.DrawImageUnscaled(source, 0, 0);
+            }
 
-        _bitmaps.Add(cacheKey, bitmap);
-        return bitmap;
+            _bitmaps.Add(cacheKey, bitmap);
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
     }
 
     public void Draw(Graphics graphics, string iconKey, RectangleF bounds, bool darkMode, int dpi)
@@ -47,7 +55,7 @@ internal sealed class PngIconCache : IDisposable
 
         int targetSize = Math.Max(1, (int)Math.Ceiling(Math.Max(bounds.Width, bounds.Height)));
         int assetSize = ResolveAssetSize(iconKey, darkMode, targetSize);
-        Bitmap bitmap = Get(iconKey, darkMode, assetSize, dpi);
+        Bitmap bitmap = Get(iconKey, darkMode, assetSize);
 
         GraphicsState state = graphics.Save();
         try
@@ -67,16 +75,6 @@ internal sealed class PngIconCache : IDisposable
     public void DrawLogical(Graphics graphics, string iconKey, RectangleF logicalBounds, bool darkMode, int dpi)
     {
         Draw(graphics, iconKey, ScaleLogical(logicalBounds, dpi), darkMode, dpi);
-    }
-
-    public void Prewarm(IEnumerable<PngIconRequest> requests, bool darkMode, int dpi)
-    {
-        foreach (PngIconRequest request in requests)
-        {
-            int targetSize = ScaleLogicalToInt(request.LogicalSize, dpi);
-            int assetSize = ResolveAssetSize(request.IconKey, darkMode, targetSize);
-            _ = Get(request.IconKey, darkMode, assetSize, dpi);
-        }
     }
 
     public void ClearBitmaps()
@@ -257,8 +255,6 @@ internal sealed class PngIconCache : IDisposable
         }
     }
 
-    private readonly record struct BitmapCacheKey(string IconKey, bool DarkMode, int SizePx, int Dpi);
+    private readonly record struct BitmapCacheKey(string IconKey, bool DarkMode, int SizePx);
     private readonly record struct AssetSizeCacheKey(string IconKey, bool DarkMode);
 }
-
-internal readonly record struct PngIconRequest(string IconKey, int LogicalSize);

@@ -26,12 +26,8 @@ public sealed partial class SettingsForm : Form
         private readonly string _label;
         private readonly bool _showTile;
         private readonly string? _levelIconStem;
-        private Bitmap? _darkIcon;
-        private Bitmap? _lightIcon;
-        private Bitmap? _darkChargingIcon;
-        private Bitmap? _lightChargingIcon;
-        private Bitmap? _darkLevelIcon;
-        private Bitmap? _lightLevelIcon;
+        private Bitmap? _icon;
+        private int _iconSize;
         private bool _dark;
 
         public BatteryPreviewItem(
@@ -56,7 +52,6 @@ public sealed partial class SettingsForm : Form
                 true);
             BackColor = Color.Transparent;
             Cursor = Cursors.Hand;
-            LoadBitmaps();
         }
 
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -68,6 +63,7 @@ public sealed partial class SettingsForm : Form
                 if (_dark == value)
                     return;
                 _dark = value;
+                _iconSize = 0;
                 Invalidate();
             }
         }
@@ -132,33 +128,23 @@ public sealed partial class SettingsForm : Form
                 iconSize,
                 iconSize);
 
-            Bitmap? source = _kind == BatteryPreviewKind.Charging
-                ? (_dark ? _darkChargingIcon : _lightChargingIcon)
-                : _kind == BatteryPreviewKind.Level
-                    ? (_dark ? _darkLevelIcon : _lightLevelIcon)
-                    : (_dark ? _darkIcon : _lightIcon);
-
-            if (source != null)
+            if (_iconSize != iconSize)
             {
-                switch (_kind)
+                _icon?.Dispose();
+                _iconSize = iconSize;
+                _icon = LoadPreviewIcon(_dark, iconSize, _kind switch
                 {
-                    case BatteryPreviewKind.Glow:
-                        DrawGlow(e.Graphics, source, iconRect, _accentColor);
-                        e.Graphics.DrawImage(source, iconRect);
-                        break;
-                    case BatteryPreviewKind.Level:
-                        // Use the exact tray assets already used by the application
-                        // (dark_green/light_green, etc.). Do not alter tray rendering.
-                        e.Graphics.DrawImage(source, iconRect);
-                        break;
-                    case BatteryPreviewKind.Solid:
-                        using (Bitmap solid = Colorize(source, _accentColor))
-                            e.Graphics.DrawImage(solid, iconRect);
-                        break;
-                    default:
-                        e.Graphics.DrawImage(source, iconRect);
-                        break;
-                }
+                    BatteryPreviewKind.Charging => "_charging",
+                    BatteryPreviewKind.Level => "_" + _levelIconStem,
+                    _ => ""
+                });
+            }
+            if (_icon != null)
+            {
+                if (_kind == BatteryPreviewKind.Solid)
+                    DrawTinted(e.Graphics, _icon, iconRect, _accentColor);
+                else
+                    e.Graphics.DrawImage(_icon, iconRect);
             }
 
             Color text = _dark ? Color.WhiteSmoke : LightText;
@@ -181,93 +167,37 @@ public sealed partial class SettingsForm : Form
         private int ScaleLogical(int logicalValue) =>
             PngIconCache.ScaleLogicalToInt(logicalValue, DeviceDpi);
 
-        private void LoadBitmaps()
-        {
-            _darkIcon = LoadIconBitmap(true, "dark.ico");
-            _lightIcon = LoadIconBitmap(false, "light.ico");
-            _darkChargingIcon = LoadIconBitmap(true, "dark_charging.ico");
-            _lightChargingIcon = LoadIconBitmap(false, "light_charging.ico");
-
-            if (!string.IsNullOrWhiteSpace(_levelIconStem))
-            {
-                _darkLevelIcon = LoadIconBitmap(true, $"dark_{_levelIconStem}.ico");
-                _lightLevelIcon = LoadIconBitmap(false, $"light_{_levelIconStem}.ico");
-            }
-        }
-
-        private static Bitmap? LoadIconBitmap(bool darkMode, string fileName)
-        {
-            try
-            {
-                string path = AssetPaths.GetThemeIconPath(darkMode, fileName);
-                if (!File.Exists(path))
-                    return null;
-
-                using Icon icon = new(path);
-                using Bitmap source = icon.ToBitmap();
-                return new Bitmap(source);
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static Bitmap Colorize(Bitmap source, Color color)
-        {
-            Bitmap result = new(source.Width, source.Height, PixelFormat.Format32bppArgb);
-            for (int y = 0; y < source.Height; y++)
-            {
-                for (int x = 0; x < source.Width; x++)
-                {
-                    Color pixel = source.GetPixel(x, y);
-                    result.SetPixel(x, y, Color.FromArgb(pixel.A, color.R, color.G, color.B));
-                }
-            }
-            return result;
-        }
-
-        private static void DrawGlow(Graphics graphics, Bitmap source, RectangleF bounds, Color glowColor)
-        {
-            using Bitmap tinted = Colorize(source, glowColor);
-            ColorMatrix alphaMatrix = new();
-            alphaMatrix.Matrix33 = 0.12f;
-            using ImageAttributes attributes = new();
-            attributes.SetColorMatrix(alphaMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-
-            for (int radius = 3; radius >= 1; radius--)
-            {
-                float alpha = 0.12f + (3 - radius) * 0.05f;
-                alphaMatrix.Matrix33 = alpha;
-                attributes.SetColorMatrix(alphaMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-                graphics.DrawImage(
-                    tinted,
-                    Rectangle.Round(new RectangleF(bounds.X - radius, bounds.Y - radius, bounds.Width + radius * 2, bounds.Height + radius * 2)),
-                    0,
-                    0,
-                    tinted.Width,
-                    tinted.Height,
-                    GraphicsUnit.Pixel,
-                    attributes);
-            }
-        }
-
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
-            {
-                _darkIcon?.Dispose();
-                _lightIcon?.Dispose();
-                _darkChargingIcon?.Dispose();
-                _lightChargingIcon?.Dispose();
-                _darkLevelIcon?.Dispose();
-                _lightLevelIcon?.Dispose();
-                _darkIcon = null;
-                _lightIcon = null;
-                _darkChargingIcon = null;
-                _lightChargingIcon = null;
-            }
+            if (disposing) _icon?.Dispose();
             base.Dispose(disposing);
         }
+    }
+
+    private static Bitmap? LoadPreviewIcon(bool dark, int size, string suffix)
+    {
+        try
+        {
+            string path = AssetPaths.GetThemeIconPath(dark, (dark ? "dark" : "light") + suffix + ".ico");
+            if (!File.Exists(path)) return null;
+            int pixels = HyperXBatteryMonitorApplicationContext.GetSourceIconSize(Math.Max(32, size));
+            using Icon icon = new(path, pixels, pixels);
+            return icon.ToBitmap();
+        }
+        catch { return null; }
+    }
+
+    private static void DrawTinted(Graphics graphics, Bitmap source, RectangleF bounds, Color color)
+    {
+        // Replace RGB while retaining the source alpha and fractional DPI placement.
+        using ImageAttributes attributes = new();
+        attributes.SetColorMatrix(new ColorMatrix
+        {
+            Matrix00 = 0, Matrix11 = 0, Matrix22 = 0,
+            Matrix40 = color.R / 255f, Matrix41 = color.G / 255f, Matrix42 = color.B / 255f
+        });
+        PointF[] corners = [bounds.Location, new(bounds.Right, bounds.Top), new(bounds.Left, bounds.Bottom)];
+        graphics.DrawImage(source, corners, new RectangleF(0, 0, source.Width, source.Height),
+            GraphicsUnit.Pixel, attributes);
     }
 }

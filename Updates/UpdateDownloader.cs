@@ -31,26 +31,30 @@ internal sealed class UpdateDownloader
     }
 
     public async Task<DownloadedUpdate> DownloadAsync(
-        AvailableRelease release,
+        AvailableRelease release, ReleaseTrust trust, string installedVersion, UpdateChannel channel, byte[] proof,
         IProgress<UpdateDownloadProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(release);
         ValidateRelease(release);
+        trust.CheckOffer(release, installedVersion, channel, proof);
         await _downloadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             DownloadedUpdate? metadata = _stateStore.Load();
-            if (metadata is not null && metadata.Tag == release.Tag &&
-                metadata.Sha256 == release.Sha256 && metadata.SizeBytes == release.SizeBytes)
+            if (metadata is not null && metadata.Matches(release))
             {
-                DownloadedUpdate? cached = await _stateStore.GetVerifiedAsync(cancellationToken)
+                DownloadedUpdate? cached = await _stateStore.GetVerifiedAsync(metadata, cancellationToken)
                     .ConfigureAwait(false);
                 if (cached is not null)
+                {
+                    trust.Authorize(_stateStore.GetInstallerPath(cached), cached, installedVersion,
+                        channel, proof, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                     return cached;
+                }
             }
 
-            Directory.CreateDirectory(_stateStore.CacheDirectory);
+            _stateStore.EnsureCacheDirectory();
             string destination = Path.Combine(_stateStore.CacheDirectory,
                 UpdateStateStore.GetInstallerFileName(release.Version));
             string temporary = Path.Combine(_stateStore.CacheDirectory,
@@ -77,6 +81,7 @@ internal sealed class UpdateDownloader
                 using IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 byte[] buffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
                 long total = 0;
+                long lastPercent = -1;
                 try
                 {
                     await using FileStream target = new(temporary, FileMode.CreateNew,
@@ -92,7 +97,12 @@ internal sealed class UpdateDownloader
                         hasher.AppendData(buffer, 0, read);
                         await target.WriteAsync(buffer.AsMemory(0, read), timeout.Token)
                             .ConfigureAwait(false);
-                        progress?.Report(new UpdateDownloadProgress(total, release.SizeBytes));
+                        long percent = total * 100 / release.SizeBytes;
+                        if (percent != lastPercent)
+                        {
+                            lastPercent = percent;
+                            progress?.Report(new UpdateDownloadProgress(total, release.SizeBytes));
+                        }
                     }
                     await target.FlushAsync(timeout.Token).ConfigureAwait(false);
                 }
@@ -106,9 +116,15 @@ internal sealed class UpdateDownloader
                         release.Sha256, StringComparison.Ordinal))
                     throw new InvalidDataException("Installer SHA-256/size validation failed.");
 
-                File.Move(temporary, destination, overwrite: true);
                 DownloadedUpdate downloaded = new(release.Tag, release.Sha256,
                     release.SizeBytes, DateTimeOffset.UtcNow, false, null);
+                // A signed replay or a proof that expired in transit must not displace a good cache.
+                using var gate = InstallationGate.SerializeWrites();
+                using var directory = Settings.ProfileFile.PinDirectory(_stateStore.CacheDirectory);
+                timeout.Token.ThrowIfCancellationRequested();
+                trust.Authorize(destination, downloaded, installedVersion, channel, proof,
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                File.Move(temporary, destination, overwrite: true);
                 _stateStore.SaveDownloaded(downloaded);
                 return downloaded;
             }

@@ -7,6 +7,10 @@ namespace HyperXBatteryTray.Hid
     {
         public static Func<int, byte[]?> BatteryReply = _ => BatteryPacket();
         public static Func<string, Stream?> OpenMicrophone = _ => null;
+        internal static PacketStream? Input;
+        private PacketStream? _input;
+        public static Action<byte[]>? Output;
+        public static int Scans;
         public static int MicrophoneOpens;
         public static int BatteryReads;
         public static int ConnectionReads;
@@ -20,8 +24,10 @@ namespace HyperXBatteryTray.Hid
         {
             BatteryReply = _ => BatteryPacket();
             OpenMicrophone = _ => null;
-            MicrophoneOpens = BatteryReads = ConnectionReads = 0;
+            Scans = MicrophoneOpens = BatteryReads = ConnectionReads = 0;
             Commands.Clear();
+            Input = null;
+            Output = null;
             Present = _ => true;
         }
 
@@ -35,7 +41,7 @@ namespace HyperXBatteryTray.Hid
         }
 
         public static string FindDevice(HyperXDeviceDefinition definition) => definition.InterfacePattern;
-        public bool Open(string path) { DevicePath = path; return true; }
+        public bool Open(string path, bool continuousReader = false) { DevicePath = path; _input = Input; return true; }
         public void Close() => DevicePath = null;
         public void Dispose() => Close();
         public void SetFeatureReport(byte[] command)
@@ -60,11 +66,19 @@ namespace HyperXBatteryTray.Hid
             return OpenMicrophone(path);
         }
         public sealed record EndpointCandidate(string Path, string Collection);
-        public static IReadOnlyList<EndpointCandidate> EnumerateControlEndpoints(HyperXDeviceDefinition definition) =>
+        public static IReadOnlyList<string> EnumerateDevicePaths() => [(++Scans).ToString()];
+        public static IReadOnlyList<EndpointCandidate> EnumerateControlEndpoints(
+            HyperXDeviceDefinition definition, IReadOnlyList<string> snapshot) =>
             Present(definition) ? new[] { new EndpointCandidate(definition.InterfacePattern, "Col03") } : [];
-        public void Write(byte[] command) => throw new InvalidOperationException("Unexpected output report");
-        public void WriteConfigurationReport(byte[] command) => throw new InvalidOperationException("Unexpected configuration write");
-        public Task<byte[]?> ReadAsync(CancellationToken token) => throw new InvalidOperationException("Unexpected primary input read");
+        public void Write(byte[] command) =>
+            (Output ?? throw new InvalidOperationException("Unexpected output report"))(command);
+        public void WriteConfigurationReport(byte[] command) => Write(command);
+        public async Task<byte[]?> ReadAsync(CancellationToken token)
+        {
+            byte[] bytes = new byte[64];
+            int count = await (_input ?? throw new InvalidOperationException()).ReadAsync(bytes, token);
+            return count == 0 ? null : bytes[..count];
+        }
     }
 
     internal static class HidEndpointPreferenceStore
@@ -78,6 +92,7 @@ namespace HyperXBatteryTray.Diagnostics
 {
     internal static class BetaDiagnostics
     {
+        public static bool IsDetailedCaptureActive => false;
         public static void Write(string name, object value) { }
         public static void WriteError(string name, Exception error) { }
     }
@@ -97,10 +112,9 @@ namespace HyperXBatteryTray.Settings
 
 namespace HyperXBatteryTray.Devices
 {
-    // Referenced by the common monitor but never instantiated by these DTS tests.
-    internal sealed class BluetoothFallbackDevice : HyperXBatteryDeviceBase
+    internal static class BluetoothBatteryProbe
     {
-        public BluetoothFallbackDevice() : base(CloudStingerCoreWirelessDevice.DtsDefinition) { }
-        public int TransportGeneration => 0;
+        public static Func<CancellationToken, Task<int?>> Read = _ => Task.FromResult<int?>(null);
+        public static Task<int?> ReadBatteryAsync(string model, CancellationToken token) => Read(token);
     }
 }

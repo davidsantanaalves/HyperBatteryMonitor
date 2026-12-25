@@ -27,17 +27,14 @@ internal sealed class LanguageDefinition
     {
         Language = language;
         ResourceFileName = resourceFileName;
-        Flag = flag;
-        NativeName = nativeName;
+        DisplayName = $"{flag} {nativeName}";
         TwoLetterIsoCode = twoLetterIsoCode;
         CulturePrefixes = culturePrefixes;
     }
 
     public AppLanguage Language { get; }
     public string ResourceFileName { get; }
-    public string Flag { get; }
-    public string NativeName { get; }
+    public string DisplayName { get; }
     public string? TwoLetterIsoCode { get; }
     public IReadOnlyList<string> CulturePrefixes { get; }
-    public string DisplayName => $"{Flag} {NativeName}";
 }

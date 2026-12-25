@@ -7,30 +7,47 @@ namespace HyperXBatteryTray.Devices;
 /// Bluetooth is battery-only fallback. While Bluetooth is active, HID is revalidated
 /// at a bounded interval so a transport change does not require an application restart.
 /// </summary>
-internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevice
+internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevice, IListenOnlyHidDevice
 {
     private const int HidFailuresBeforeBluetooth = 2;
     private static readonly TimeSpan HidRecoveryProbeInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan BluetoothDiscoveryGracePeriod = TimeSpan.FromSeconds(12);
 
-    private readonly IHyperXDevice _hid;
+    private readonly ReceiverAwareDevice _hid;
     private readonly BluetoothBatteryDevice _bluetooth;
-    private IHyperXDevice? _active;
-    private bool _disposed;
+    private volatile IHyperXDevice? _active;
+    private volatile bool _disposed;
     private int _transportGeneration;
     private bool _awaitingBluetoothFallback;
     private DateTime _bluetoothFallbackStartedUtc;
     private DateTime _nextHidRecoveryProbeUtc;
     private int _hidConsecutiveBatteryFailures;
 
-    public BluetoothFallbackDevice(IHyperXDevice hid, string modelName)
+    public BluetoothFallbackDevice(ReceiverAwareDevice hid, string modelName)
     {
         _hid = hid;
         _bluetooth = new BluetoothBatteryDevice(modelName);
     }
 
     public bool IsUsingBluetooth => ReferenceEquals(_active, _bluetooth);
-    internal int TransportGeneration => Volatile.Read(ref _transportGeneration);
+    public int SessionGeneration => Volatile.Read(ref _transportGeneration);
+    public bool IsListening => ReferenceEquals(_active, _hid) && _hid.IsListening;
+    public bool SupportsEventDrivenBattery => IsListening;
+    public void EnableListenOnlyMonitoring() => _hid.EnableListenOnlyMonitoring();
+    public event EventHandler<bool>? PhysicalConnectionChanged;
+    public event EventHandler? HidReaderStopped;
+
+    private void RelayConnection(object? sender, bool connected)
+    {
+        if (!ReferenceEquals(sender, _active)) return;
+        if (!connected) Interlocked.Increment(ref _transportGeneration);
+        PhysicalConnectionChanged?.Invoke(this, connected);
+    }
+
+    private void RelayStopped(object? sender, EventArgs e)
+    {
+        if (ReferenceEquals(sender, _active)) HidReaderStopped?.Invoke(this, e);
+    }
 
     public string Name => _hid.Name;
     public ushort VendorId => _active?.VendorId ?? _hid.VendorId;
@@ -44,18 +61,13 @@ internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevi
         _active?.SupportsMicrophoneMuteMonitoring ?? _hid.SupportsMicrophoneMuteMonitoring;
 
     // Never expose device configuration over the battery-only Bluetooth fallback.
-    public bool SupportsAutoPowerOff => ReferenceEquals(_active, _hid) &&
-        _hid is IAutoPowerOffDevice { SupportsAutoPowerOff: true };
+    public bool SupportsAutoPowerOff => ReferenceEquals(_active, _hid) && _hid.SupportsAutoPowerOff;
 
     public Task<int?> QueryAutoPowerOffAsync(CancellationToken cancellationToken = default) =>
-        SupportsAutoPowerOff && _hid is IAutoPowerOffDevice setting
-            ? setting.QueryAutoPowerOffAsync(cancellationToken)
-            : Task.FromResult<int?>(null);
+        SupportsAutoPowerOff ? _hid.QueryAutoPowerOffAsync(cancellationToken) : Task.FromResult<int?>(null);
 
     public Task<bool> SetAutoPowerOffAsync(int minutes, CancellationToken cancellationToken = default) =>
-        SupportsAutoPowerOff && _hid is IAutoPowerOffDevice setting
-            ? setting.SetAutoPowerOffAsync(minutes, cancellationToken)
-            : Task.FromResult(false);
+        SupportsAutoPowerOff ? _hid.SetAutoPowerOffAsync(minutes, cancellationToken) : Task.FromResult(false);
 
     public event EventHandler<int>? BatteryChanged;
     public event EventHandler<bool>? ChargingChanged;
@@ -86,10 +98,12 @@ internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevi
 
             // A slow/failed Windows Bluetooth call must never prevent USB recovery.
             _awaitingBluetoothFallback = false;
+            _bluetooth.Disconnect();
         }
 
         if (_hid.Connect())
         {
+            _bluetooth.Disconnect();
             SetActive(_hid);
             return true;
         }
@@ -105,6 +119,7 @@ internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevi
 
     public async Task<int?> QueryBatteryAsync(CancellationToken cancellationToken = default)
     {
+        int generation = SessionGeneration;
         IHyperXDevice? active = _active;
         if (active == null) return null;
 
@@ -118,6 +133,8 @@ internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevi
                 if (_hid.Connect())
                 {
                     int? verified = await _hid.QueryBatteryAsync(cancellationToken).ConfigureAwait(false);
+                    if (_disposed || generation != SessionGeneration || !ReferenceEquals(active, _active))
+                        return null;
                     if (verified is >= 0 and <= 100 && !cancellationToken.IsCancellationRequested)
                     {
                         ClearActive(); // Unsubscribe and disconnect Bluetooth only.
@@ -145,6 +162,9 @@ internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevi
         }
 
         int? percent = await active.QueryBatteryAsync(cancellationToken).ConfigureAwait(false);
+        if (_disposed || generation != SessionGeneration || !ReferenceEquals(active, _active) ||
+            cancellationToken.IsCancellationRequested)
+            return null;
         if (ReferenceEquals(active, _hid))
         {
             if (percent is >= 0 and <= 100)
@@ -157,8 +177,6 @@ internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevi
             {
                 _awaitingBluetoothFallback = true;
                 _bluetoothFallbackStartedUtc = DateTime.UtcNow;
-                // Start Bluetooth discovery without blocking the HID monitor.
-                _bluetooth.Connect();
             }
         }
         return percent;
@@ -177,6 +195,11 @@ internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevi
     {
         _active = device;
         Interlocked.Increment(ref _transportGeneration);
+        if (device == _hid)
+        {
+            _hid.PhysicalConnectionChanged += RelayConnection;
+            _hid.HidReaderStopped += RelayStopped;
+        }
         device.BatteryChanged += RelayBattery;
         device.ChargingChanged += RelayCharging;
         device.MicrophoneMuteChanged += RelayMicrophone;
@@ -200,6 +223,12 @@ internal sealed class BluetoothFallbackDevice : IHyperXDevice, IAutoPowerOffDevi
         IHyperXDevice? previous = _active;
         if (previous == null) return;
         _active = null;
+        Interlocked.Increment(ref _transportGeneration);
+        if (previous == _hid)
+        {
+            _hid.PhysicalConnectionChanged -= RelayConnection;
+            _hid.HidReaderStopped -= RelayStopped;
+        }
         previous.BatteryChanged -= RelayBattery;
         previous.ChargingChanged -= RelayCharging;
         previous.MicrophoneMuteChanged -= RelayMicrophone;

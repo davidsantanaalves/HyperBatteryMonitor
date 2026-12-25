@@ -13,7 +13,7 @@ public sealed class HyperXDeviceDefinition
     public IReadOnlyList<string> AlternateInterfacePatterns { get; init; } = Array.Empty<string>();
 
     // Set only when a documented HID control collection's Usage Page/Usage is known.
-    // A null pair retains the existing exact/first-match behavior for legacy drivers.
+    // Without a descriptor gate only a unique matching path can be used.
     public ushort? ControlUsagePage { get; init; }
     public ushort? ControlUsage { get; init; }
 
@@ -32,11 +32,13 @@ public sealed class HyperXDeviceDefinition
 
     public bool Matches(string devicePath)
     {
-        return devicePath.Contains(
-            InterfacePattern,
-            StringComparison.OrdinalIgnoreCase) ||
-            AlternateInterfacePatterns.Any(pattern =>
-                !string.IsNullOrWhiteSpace(pattern) &&
-                devicePath.Contains(pattern, StringComparison.OrdinalIgnoreCase));
+        if (devicePath.Contains(InterfacePattern, StringComparison.OrdinalIgnoreCase)) return true;
+        for (int i = 0; i < AlternateInterfacePatterns.Count; i++)
+        {
+            string pattern = AlternateInterfacePatterns[i];
+            if (!string.IsNullOrWhiteSpace(pattern) &&
+                devicePath.Contains(pattern, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
     }
 }

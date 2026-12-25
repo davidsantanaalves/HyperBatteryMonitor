@@ -49,6 +49,7 @@ public sealed partial class SettingsForm : Form
             {
                 using Image source = Image.FromFile(logoPath);
                 logo.Image = new Bitmap(source);
+                logo.Disposed += (_, _) => logo.Image?.Dispose();
                 logo.Size = ScaleUiSize(source.Width, source.Height);
             }
         }
@@ -136,8 +137,10 @@ public sealed partial class SettingsForm : Form
         licensesLink.LinkClicked += (_, _) => OpenExternalUrl("https://github.com/davidsantanaalves/HyperBatteryMonitor/blob/main/LICENSE");
         legal.Controls.Add(licensesLink, 1, 2);
 
-        // Updates follow Legal, with the flexible spacer after both cards.
-        BuildAboutUpdatesCard();
+        if (InstallationGate.MonitorOnly)
+            AddResponsiveRow(CreateUpdateLabel("CaptureReadOnly", 9f, foreground), 86, 0);
+        if (!InstallationGate.MonitorOnly || _updateCoordinator?.IsStoreManaged == true)
+            BuildAboutUpdatesCard();
 
         // Keep any unused vertical space outside the About cards. Without a trailing
         // flexible row, WinForms can visually stretch the final content row to fill
@@ -343,7 +346,7 @@ public sealed partial class SettingsForm : Form
         {
             Size = new Size(S(44), S(25)),
             DarkMode = dark,
-            Checked = BetaDiagnostics.IsEssentialLoggingEnabled,
+            Checked = BetaDiagnostics.HasEssentialConsent,
             AccessibleName = L("BetaDiagnosticsDialogTitle")
         };
         intro.Controls.Add(statusText);
@@ -363,6 +366,11 @@ public sealed partial class SettingsForm : Form
         detailed.Controls.Add(detailedState);
         detailed.Controls.Add(startDetailed);
         detailed.Controls.Add(stopDetailed);
+        ActionButton extraAction = Button(L("BetaDiagnosticsResume"), false);
+        ActionButton retryEssential = Button(L("BetaDiagnosticsRetry"), false);
+        detailed.Controls.Add(extraAction);
+        intro.Controls.Add(retryEssential);
+        bool showExtra = false, showRetry = false;
 
         RoundedPanel storage = Card();
         Panel storageIcon = OutlineGlyph(false);
@@ -483,6 +491,12 @@ public sealed partial class SettingsForm : Form
                 int introHeight = Math.Max(S(124), statusTop +
                     Math.Max(statusHeight, S(25)) + S(12));
 
+                if (showRetry)
+                {
+                    int width = Math.Min(textWidth, ActionWidth(retryEssential, S(120)));
+                    retryEssential.Bounds = new Rectangle(textLeft, introHeight, width, ActionHeight(retryEssential));
+                    introHeight += retryEssential.Height + S(12);
+                }
                 intro.Bounds = new Rectangle(left, top, cardWidth, introHeight);
                 introIcon.Bounds = new Rectangle(S(19), S(21), S(25), S(25));
                 introTitle.Bounds = new Rectangle(textLeft, introTitleTop,
@@ -528,6 +542,13 @@ public sealed partial class SettingsForm : Form
                         ? detailedBodyTop + Math.Max(detailedStateHeight, detailedActionHeight)
                         : detailedButtonTop + detailedActionHeight) + S(12));
 
+                if (showExtra)
+                {
+                    int width = Math.Min(bodyAvailable, ActionWidth(extraAction, S(150)));
+                    extraAction.Bounds = new Rectangle(cardWidth - insideRight - width, detailedHeight,
+                        width, ActionHeight(extraAction));
+                    detailedHeight += extraAction.Height + S(12);
+                }
                 detailed.Bounds = new Rectangle(left, top, cardWidth, detailedHeight);
                 detailedIcon.Bounds = new Rectangle(S(15), S(14), S(27), S(27));
                 detailedTitle.Bounds = new Rectangle(S(54), S(8),
@@ -695,6 +716,7 @@ public sealed partial class SettingsForm : Form
         viewport.SizeChanged += (_, _) => LayoutDiagnostics();
         LayoutDiagnostics();
 
+        var candidate = BetaDiagnostics.GetResumeCandidate();
         bool maintenanceBusy = false;
         close.Click += (_, _) => modal.Close();
         openLogs.Click += (_, _) =>
@@ -702,11 +724,11 @@ public sealed partial class SettingsForm : Form
             UpdateStorage();
             try
             {
-                if (!Directory.Exists(BetaDiagnostics.LogsFolder))
-                    Directory.CreateDirectory(BetaDiagnostics.LogsFolder);
+                string folder = BetaDiagnostics.LogsFolder;
+                Directory.CreateDirectory(folder);
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                 {
-                    FileName = BetaDiagnostics.LogsFolder, UseShellExecute = true
+                    FileName = folder, UseShellExecute = true
                 });
             }
             catch
@@ -730,6 +752,13 @@ public sealed partial class SettingsForm : Form
         int UpdateStorage()
         {
             var (files, bytes) = BetaDiagnostics.GetStorageUsage();
+            if (files < 0)
+            {
+                storageUsage.Text = L("BetaDiagnosticsStorageUnavailable");
+                clearLogs.Enabled = files == -2 && !maintenanceBusy && !InstallationGate.MonitorOnly;
+                LayoutDiagnostics();
+                return files;
+            }
             var culture = System.Globalization.CultureInfo.CurrentCulture;
             string size;
             string unitKey;
@@ -752,7 +781,7 @@ public sealed partial class SettingsForm : Form
             storageUsage.Text = string.Format(culture, L("BetaDiagnosticsStorageUsage"),
                 files, size, L(unitKey));
             LayoutDiagnostics();
-            clearLogs.Enabled = !maintenanceBusy;
+            clearLogs.Enabled = !maintenanceBusy && !InstallationGate.MonitorOnly;
             return files;
         }
 
@@ -763,33 +792,114 @@ public sealed partial class SettingsForm : Form
         void ShowState()
         {
             bool active = BetaDiagnostics.IsEssentialLoggingEnabled;
-            statusText.Text = L("BetaDiagnosticsStatus") + "  " +
-                (active ? "●  " + L("BetaDiagnosticsActive") : "○  " + L("BetaDiagnosticsInactive"));
+            bool consent = BetaDiagnostics.HasEssentialConsent;
+            string status = L("BetaDiagnosticsStatus") + "  " + (active ? "●  " + L("BetaDiagnosticsActive")
+                : "○  " + L(consent ? "BetaDiagnosticsWriterUnavailable" : "BetaDiagnosticsInactive"));
             statusText.ForeColor = active ? (dark ? Color.FromArgb(123, 224, 145) : Color.FromArgb(0, 130, 62)) : subtle;
-            if (toggle.Checked != active)
+            if (toggle.Checked != consent)
             {
                 handling = true;
-                toggle.Checked = active;
+                toggle.Checked = consent;
                 handling = false;
             }
             DateTimeOffset? ends = BetaDiagnostics.DetailedCaptureEndsAtUtc;
-            bool detailedActive = BetaDiagnostics.IsDetailedCaptureActive && ends.HasValue;
-            startDetailed.Visible = !detailedActive;
-            startDetailed.Enabled = !detailedActive && !maintenanceBusy;
-            stopDetailed.Visible = detailedActive;
-            stopDetailed.Enabled = detailedActive && !maintenanceBusy;
-            toggle.Enabled = !maintenanceBusy;
-            string newDetailedState = detailedActive
-                ? string.Format(L("BetaDiagnosticsDetailedRemaining"),
-                    Math.Max(1, (int)Math.Ceiling((ends!.Value - DateTimeOffset.UtcNow).TotalMinutes)))
+            bool recording = BetaDiagnostics.IsDetailedCaptureActive && ends.HasValue;
+            bool pending = BetaDiagnostics.RevocationPending;
+            bool unavailable = BetaDiagnostics.ScopeUnavailable;
+            if (candidate?.DeadlineUtcTicks <= DateTimeOffset.UtcNow.UtcTicks) candidate = null;
+            bool canStop = ends.HasValue || pending || BetaDiagnostics.Activating;
+            bool retry = ends.HasValue && !recording;
+            bool offer = candidate != null && !canStop && !unavailable;
+            startDetailed.Visible = !canStop;
+            startDetailed.Enabled = !InstallationGate.MonitorOnly && !canStop && !maintenanceBusy && !unavailable;
+            stopDetailed.Visible = canStop;
+            stopDetailed.Enabled = canStop;
+            toggle.Enabled = !maintenanceBusy && (!InstallationGate.MonitorOnly || consent);
+            retryEssential.Enabled = extraAction.Enabled = !maintenanceBusy;
+            int minutes = Math.Max(1, (int)Math.Ceiling(((ends ?? DateTimeOffset.UtcNow) -
+                DateTimeOffset.UtcNow).TotalMinutes));
+            string state = InstallationGate.MonitorOnly ? L("CaptureReadOnly")
+                : pending ? L("BetaDiagnosticsCaptureRevokeFailure")
+                : unavailable ? L(BetaDiagnostics.ScopeBusy ? "BetaDiagnosticsScopeBusy" : "BetaDiagnosticsCheckFailed")
+                : BetaDiagnostics.Activating ? L("BetaDiagnosticsStarting")
+                : recording ? string.Format(L("BetaDiagnosticsDetailedRemaining"), minutes)
+                : retry ? string.Format(L("BetaDiagnosticsCaptureUnavailable"), minutes)
+                : offer ? string.Format(L("BetaDiagnosticsResumeAvailable"),
+                    new DateTimeOffset(candidate!.DeadlineUtcTicks, TimeSpan.Zero).UtcDateTime.ToString("u"))
                 : L("BetaDiagnosticsDetailedInactive");
-            if (detailedState.Text != newDetailedState)
+            if (detailedState.Text != state || statusText.Text != status || showExtra != (offer || retry || unavailable)
+                || showRetry != (consent && !active && !retry))
             {
-                detailedState.Text = newDetailedState;
+                statusText.Text = status;
+                detailedState.Text = state;
+                extraAction.Text = L(offer ? "BetaDiagnosticsResume" : "BetaDiagnosticsRetry");
+                extraAction.Visible = showExtra = offer || retry || unavailable;
+                retryEssential.Visible = showRetry = consent && !active && !retry;
                 LayoutDiagnostics();
             }
         }
-        startDetailed.Click += (_, _) =>
+
+        void Report(string key) => ShowDiagnosticsResultDialog(modal, L(key),
+            false, dark, background, cardFill, fg, border);
+
+        async Task CompleteStart(Task<bool> operation)
+        {
+            maintenanceBusy = true;
+            candidate = null;
+            ShowState();
+            bool started = await operation;
+            maintenanceBusy = false;
+            if (modal.IsDisposed) return;
+            if (!BetaDiagnostics.ScopeUnavailable) candidate = BetaDiagnostics.GetResumeCandidate();
+            ShowState();
+            UpdateStorage();
+            if (!started)
+                Report(BetaDiagnostics.RevocationPending ? "BetaDiagnosticsRollbackFailure"
+                    : BetaDiagnostics.ScopeBusy ? "BetaDiagnosticsScopeBusy"
+                    : BetaDiagnostics.ScopeUnavailable ? "BetaDiagnosticsCheckFailed"
+                    : "BetaDiagnosticsCaptureStartFailure");
+        }
+
+        async Task RetryWriter()
+        {
+            maintenanceBusy = true;
+            ShowState();
+            bool success = await BetaDiagnostics.RetryWriterAsync();
+            maintenanceBusy = false;
+            if (modal.IsDisposed) return;
+            ShowState();
+            UpdateStorage();
+            if (!success) Report("BetaDiagnosticsWriterUnavailable");
+        }
+
+        retryEssential.Click += async (_, _) => await RetryWriter();
+        extraAction.Click += async (_, _) =>
+        {
+            if (maintenanceBusy) return;
+            if (BetaDiagnostics.ScopeUnavailable)
+            {
+                candidate = BetaDiagnostics.GetResumeCandidate();
+                ShowState();
+                UpdateStorage();
+                return;
+            }
+            if (candidate is not { } offered)
+            {
+                await RetryWriter();
+                return;
+            }
+            using BetaConsentDialog consent = new(_selectedLanguage, _selectedTheme,
+                temporaryCaptureHours: offered.DurationHours,
+                resumeUntilUtc: new DateTimeOffset(offered.DeadlineUtcTicks, TimeSpan.Zero));
+            if (consent.ShowDialog(modal) != DialogResult.OK)
+            {
+                candidate = BetaDiagnostics.GetResumeCandidate();
+                ShowState();
+                return;
+            }
+            await CompleteStart(BetaDiagnostics.TryResumeDetailedCapture(offered, confirmed: true));
+        };
+        startDetailed.Click += async (_, _) =>
         {
             if (maintenanceBusy) return;
             UpdateStorage();
@@ -797,7 +907,7 @@ public sealed partial class SettingsForm : Form
                 background, cardFill, fg, subtle, border);
             UpdateStorage();
             if (!hours.HasValue) return;
-            bool temporaryConsent = !BetaDiagnostics.IsEssentialLoggingEnabled;
+            bool temporaryConsent = !BetaDiagnostics.HasEssentialConsent;
             if (temporaryConsent)
             {
                 // Ephemeral permission: never write consent or Settings here.
@@ -812,23 +922,23 @@ public sealed partial class SettingsForm : Form
                     return;
                 }
             }
-            if (!BetaDiagnostics.StartDetailedCapture(hours.Value,
-                allowTemporary: temporaryConsent))
-                ShowDiagnosticsResultDialog(modal, L("BetaDiagnosticsCaptureStartFailure"),
-                    false, dark, background, cardFill, fg, border);
-            ShowState();
-            UpdateStorage();
+            await CompleteStart(BetaDiagnostics.StartDetailedCapture(hours.Value, allowTemporary: temporaryConsent));
         };
         stopDetailed.Click += (_, _) =>
         {
-            BetaDiagnostics.StopDetailedCapture();
+            if (!BetaDiagnostics.StopDetailedCapture())
+                Report(BetaDiagnostics.RevocationPending ? "BetaDiagnosticsCaptureRevokeFailure"
+                    : "BetaDiagnosticsScopeBusy");
+            candidate = BetaDiagnostics.GetResumeCandidate();
             ShowState();
             UpdateStorage();
         };
         clearLogs.Click += async (_, _) =>
         {
             if (maintenanceBusy) return;
-            if (UpdateStorage() == 0)
+            int count = UpdateStorage();
+            if (count == -1) { Report("BetaDiagnosticsStorageUnavailable"); return; }
+            if (count == 0)
             {
                 ShowDiagnosticsResultDialog(modal, L("BetaDiagnosticsNoLogsToClear"),
                     true, dark, background, cardFill, fg, border);
@@ -844,19 +954,18 @@ public sealed partial class SettingsForm : Form
             }
             maintenanceBusy = true;
             clearLogs.Enabled = false;
-            toggle.Enabled = false;
-            startDetailed.Enabled = false;
-            stopDetailed.Enabled = false;
-            bool success;
-            try { success = await BetaDiagnostics.ClearLogsAsync(); }
-            catch { success = false; }
+            ShowState();
+            bool deleted = false, restored = false;
+            try { (deleted, restored) = await BetaDiagnostics.ClearLogsAsync(); }
+            catch { /* Report incomplete maintenance below. */ }
             finally { maintenanceBusy = false; }
             if (modal.IsDisposed) return;
             UpdateStorage();
             ShowState();
             ShowDiagnosticsResultDialog(modal,
-                L(success ? "BetaDiagnosticsClearSuccess" : "BetaDiagnosticsClearFailure"),
-                success, dark, background, cardFill, fg, border);
+                L(deleted ? restored ? "BetaDiagnosticsClearSuccess" : "BetaDiagnosticsClearPartial"
+                    : BetaDiagnostics.ScopeBusy ? "BetaDiagnosticsScopeBusy" : "BetaDiagnosticsClearFailure"),
+                deleted && restored, dark, background, cardFill, fg, border);
         };
         captureStatusTimer.Tick += (_, _) => ShowState();
         modal.Shown += (_, _) => captureStatusTimer.Start();
@@ -866,6 +975,13 @@ public sealed partial class SettingsForm : Form
             if (handling) return;
             UpdateStorage();
             bool enable = toggle.Checked;
+            if (InstallationGate.MonitorOnly)
+            {
+                if (!enable) BetaDiagnostics.DisableEssentialLogging();
+                ShowState();
+                Report("BetaDiagnosticsConsentSaveError");
+                return;
+            }
             if (enable)
             {
                 using BetaConsentDialog consent = new(_selectedLanguage, _selectedTheme);
@@ -880,16 +996,13 @@ public sealed partial class SettingsForm : Form
             {
                 // A fresh disk profile avoids saving unrelated unapplied Settings UI edits.
                 SettingsManager manager = new();
-                AppSettings persisted = manager.Load();
-                persisted.BetaDiagnosticsConsentVersion = enable
-                    ? BetaDiagnostics.ConsentVersion : -BetaDiagnostics.ConsentVersion;
-                manager.Save(persisted);
-                _settings.BetaDiagnosticsConsentVersion = persisted.BetaDiagnosticsConsentVersion;
+                manager.SaveConsent(_settings, enable);
                 if (enable)
                 {
                     BetaDiagnostics.Start();
-                    BetaDiagnostics.Write("Diagnostics.EnabledFromAbout",
-                        new { Version = AppReleaseInfo.SemanticVersion });
+                    if (BetaDiagnostics.IsDetailedCaptureActive)
+                        BetaDiagnostics.Write("Diagnostics.EnabledFromAbout",
+                            new { Version = AppReleaseInfo.SemanticVersion });
                 }
                 else
                 {
@@ -899,6 +1012,7 @@ public sealed partial class SettingsForm : Form
             }
             catch
             {
+                if (!enable) BetaDiagnostics.DisableEssentialLogging();
                 MessageBox.Show(modal, L("BetaDiagnosticsConsentSaveError"),
                     L("BetaDiagnosticsConsentTitle"), MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
@@ -1321,7 +1435,7 @@ public sealed partial class SettingsForm : Form
             TextAlign = ContentAlignment.MiddleCenter,
             Bounds = new Rectangle(ScaleUi(16), ScaleUi(20), ScaleUi(28), ScaleUi(40))
         };
-        _ = new Label
+        Label result = new()
         {
             Parent = card,
             AutoSize = false,
@@ -1333,6 +1447,14 @@ public sealed partial class SettingsForm : Form
             Bounds = new Rectangle(ScaleUi(56), ScaleUi(12),
                 card.Width - ScaleUi(72), ScaleUi(68))
         };
+        int needed = TextRenderer.MeasureText(message, result.Font, new Size(result.Width, int.MaxValue),
+            TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height + ScaleUi(6);
+        if (needed > result.Height)
+        {
+            dialog.Height += needed - result.Height;
+            card.Height += needed - result.Height;
+            result.Height = needed;
+        }
 
         ActionButton okButton = CreateDialogActionButton(L("Ok"), dark, true, background);
         okButton.Parent = dialog;

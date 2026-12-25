@@ -26,7 +26,7 @@ internal static class UpdateChannelPolicy
                IsStableRollback(installed, target, channel);
     }
 
-    private static bool IsBeta(ReleaseVersion version) =>
+    internal static bool IsBeta(ReleaseVersion version) =>
         version.Prerelease is "beta" ||
         (version.Prerelease?.StartsWith("beta.", StringComparison.Ordinal) ?? false);
 }

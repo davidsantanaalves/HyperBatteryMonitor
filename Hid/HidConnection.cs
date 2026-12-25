@@ -41,7 +41,7 @@ public sealed class HidConnection : IDisposable
     private void TraceReport(string direction, string method, string status,
         byte[]? report, int bytes, Exception? error = null)
     {
-        if (!BetaDiagnostics.IsEnabled) return;
+        if (!BetaDiagnostics.IsDetailedCaptureActive) return;
         BetaDiagnostics.Write("HID.RawReport", new
         {
             Direction = direction,
@@ -57,6 +57,16 @@ public sealed class HidConnection : IDisposable
         });
     }
 
+    private void TraceOutputReportFallback(byte[] outputReport, int error)
+    {
+        if (!BetaDiagnostics.IsDetailedCaptureActive) return;
+        BetaDiagnostics.Write("HID.OutputReportFallback", new
+        {
+            DevicePath, Win32Error = error,
+            Method = "HidD_SetOutputReport", Status = "NativeCallFailed",
+            Hex = Convert.ToHexString(outputReport)
+        });
+    }
 
     public string? DevicePath { get; private set; }
 
@@ -70,12 +80,12 @@ public sealed class HidConnection : IDisposable
         _writeHandle is { IsInvalid: false } &&
         _readHandle is { IsInvalid: false };
 
-    public bool Open(string devicePath)
+    public bool Open(string devicePath, bool continuousReader = false)
     {
         ThrowIfDisposed();
 
         Close();
-        if (BetaDiagnostics.IsEnabled)
+        if (BetaDiagnostics.IsDetailedCaptureActive)
             BetaDiagnostics.Write("HID.OpenAttempt", new { Path = devicePath });
 
         _writeHandle = CreateFile(
@@ -94,7 +104,7 @@ public sealed class HidConnection : IDisposable
             _writeHandle.Dispose();
             _writeHandle = null;
             if (BetaDiagnostics.IsEnabled)
-                BetaDiagnostics.Write("HID.OpenFailed", new { Path = devicePath, Stage = "WriteHandle", ErrorCode = error });
+                BetaDiagnostics.Write("HID.OpenFailed", new BetaDiagnostics.HidOpenFailure(devicePath, "WriteHandle", error));
 
             throw new Win32Exception(
                 error,
@@ -108,7 +118,7 @@ public sealed class HidConnection : IDisposable
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             IntPtr.Zero,
             OPEN_EXISTING,
-            0,
+            continuousReader ? 0x40000000u /* FILE_FLAG_OVERLAPPED */ : 0,
             IntPtr.Zero);
 
         if (_readHandle.IsInvalid)
@@ -116,7 +126,7 @@ public sealed class HidConnection : IDisposable
             int error = Marshal.GetLastWin32Error();
 
             if (BetaDiagnostics.IsEnabled)
-                BetaDiagnostics.Write("HID.OpenFailed", new { Path = devicePath, Stage = "ReadHandle", ErrorCode = error });
+                BetaDiagnostics.Write("HID.OpenFailed", new BetaDiagnostics.HidOpenFailure(devicePath, "ReadHandle", error));
             Close();
 
             throw new Win32Exception(
@@ -149,11 +159,11 @@ public sealed class HidConnection : IDisposable
         _readStream = new FileStream(
             _readHandle,
             FileAccess.Read,
-            4096,
-            isAsync: false);
+            continuousReader ? 1 : 4096,
+            isAsync: continuousReader);
 
         DevicePath = devicePath;
-        if (BetaDiagnostics.IsEnabled)
+        if (BetaDiagnostics.IsDetailedCaptureActive)
             BetaDiagnostics.Write("HID.Opened", new { DevicePath, InputReportByteLength, OutputReportByteLength, FeatureReportByteLength });
 
         return true;
@@ -223,13 +233,7 @@ public sealed class HidConnection : IDisposable
                 return;
             }
             int error = Marshal.GetLastWin32Error();
-            if (BetaDiagnostics.IsEnabled)
-                BetaDiagnostics.Write("HID.OutputReportFallback", new
-                {
-                    DevicePath, Win32Error = error,
-                    Method = "HidD_SetOutputReport", Status = "NativeCallFailed",
-                    Hex = Convert.ToHexString(outputReport)
-                });
+            TraceOutputReportFallback(outputReport, error);
             try
             {
                 if (_writeStream == null)
@@ -344,7 +348,7 @@ public sealed class HidConnection : IDisposable
         }
         catch (OperationCanceledException)
         {
-            if (BetaDiagnostics.IsEnabled)
+            if (BetaDiagnostics.IsDetailedCaptureActive)
                 BetaDiagnostics.Write("HID.ReadCanceled", new { DevicePath });
             return null;
         }
@@ -377,12 +381,11 @@ public sealed class HidConnection : IDisposable
 
     /// <summary>
     /// Enumerates only the documented control collection for a family. Legacy
-    /// definitions without an explicit usage are kept on their original first
-    /// matching HID path, rather than probing unknown firmware/audio interfaces.
+    /// definitions without an explicit usage require one unique path.
     /// Enumeration uses metadata-only handles and sends no device reports.
     /// </summary>
     internal static IReadOnlyList<EndpointCandidate> EnumerateControlEndpoints(
-        HyperXDeviceDefinition definition)
+        HyperXDeviceDefinition definition, IReadOnlyList<string> snapshot)
     {
         ArgumentNullException.ThrowIfNull(definition);
         // A physically documented exact MI/Col already pins a control endpoint.
@@ -394,15 +397,12 @@ public sealed class HidConnection : IDisposable
         if (exactCollection || definition.ControlUsagePage is null ||
             definition.ControlUsage is null)
         {
-            string? originalPath = FindDevice(definition);
-            return originalPath == null
-                ? Array.Empty<EndpointCandidate>()
-                : new[] { new EndpointCandidate(originalPath,
-                    ExtractCollection(originalPath), 0, 0, 0, 0) };
+            string? path = UniquePath(definition, snapshot, rejectAmbiguity: true);
+            return path == null ? [] : [new EndpointCandidate(path, ExtractCollection(path), 0, 0, 0, 0)];
         }
 
         List<EndpointCandidate> candidates = new();
-        foreach (string path in EnumerateDevicePaths(definition.Matches))
+        foreach (string path in snapshot.Where(definition.Matches))
         {
             // Open access 0: descriptor-only inspection, no HID writes/reads.
             using SafeFileHandle metadata = CreateFile(path, 0,
@@ -434,19 +434,25 @@ public sealed class HidConnection : IDisposable
         return match.Success ? match.Value.ToUpperInvariant() : string.Empty;
     }
 
-    // Safety gate for experimental passive mode: the legacy endpoint selector
-    // may return only the first path. Count all matching paths before bypassing
-    // ReceiverAwareDevice's multi-receiver validation.
-    internal static int CountMatchingDevicePaths(HyperXDeviceDefinition definition)
-    {
-        ArgumentNullException.ThrowIfNull(definition);
-        return EnumerateDevicePaths(definition.Matches).Count;
-    }
+    public static string? FindDevice(HyperXDeviceDefinition definition) =>
+        UniquePath(definition, EnumerateDevicePaths());
 
-    public static string? FindDevice(HyperXDeviceDefinition definition)
+    internal static string? UniquePath(HyperXDeviceDefinition definition,
+        IReadOnlyList<string> snapshot, bool rejectAmbiguity = false)
     {
         ArgumentNullException.ThrowIfNull(definition);
-        return FindDevicePath(definition.Matches);
+        string? match = null;
+        foreach (string path in snapshot)
+        {
+            if (!definition.Matches(path)) continue;
+            if (match != null)
+            {
+                if (rejectAmbiguity) throw new InvalidOperationException("Ambiguous HID control endpoint.");
+                return null;
+            }
+            match = path;
+        }
+        return match;
     }
 
     public static string? FindDeviceByInterfacePattern(string interfacePattern)
@@ -461,7 +467,7 @@ public sealed class HidConnection : IDisposable
     }
 
     private static string? FindDevicePath(Func<string, bool> matches) =>
-        EnumerateDevicePaths(matches).FirstOrDefault();
+        EnumerateDevicePaths().FirstOrDefault(matches);
 
     // Input-only collections cannot use Open(), which requires an output report.
     // Match the PnP parent so a second receiver can never supply this one's events.
@@ -470,9 +476,9 @@ public sealed class HidConnection : IDisposable
     {
         uint? parent = GetHidParent(devicePath);
         if (parent == null) return null;
-        var paths = EnumerateDevicePaths(path =>
+        var paths = EnumerateDevicePaths().Where(path =>
             path.Contains(interfacePattern, StringComparison.OrdinalIgnoreCase) &&
-            GetHidParent(path) == parent);
+            GetHidParent(path) == parent).ToList();
         if (paths.Count != 1) return null;
 
         SafeFileHandle handle = CreateFile(paths[0], GENERIC_READ,
@@ -510,7 +516,7 @@ public sealed class HidConnection : IDisposable
     [DllImport("cfgmgr32.dll")]
     private static extern uint CM_Get_Parent(out uint parent, uint node, uint flags);
 
-    private static IReadOnlyList<string> EnumerateDevicePaths(Func<string, bool> matches)
+    internal static IReadOnlyList<string> EnumerateDevicePaths()
     {
         List<string> paths = new();
         Guid hidGuid = HidClassGuid;
@@ -531,12 +537,15 @@ public sealed class HidConnection : IDisposable
                     ref hidGuid, index, ref interfaceData))
                 {
                     if (Marshal.GetLastWin32Error() != ERROR_NO_MORE_ITEMS)
+                    {
                         System.Diagnostics.Debug.WriteLine("HID interface enumeration failed.");
+                        return [];
+                    }
                     break;
                 }
 
                 string? path = GetDevicePath(set, ref interfaceData);
-                if (path != null && matches(path))
+                if (path != null)
                     paths.Add(path);
             }
         }
@@ -672,7 +681,12 @@ public sealed class HidConnection : IDisposable
 
     public void Close()
     {
-        if (DevicePath != null && BetaDiagnostics.IsEnabled)
+        lock (_outputGate) CloseHandles();
+    }
+
+    private void CloseHandles()
+    {
+        if (DevicePath != null && BetaDiagnostics.IsDetailedCaptureActive)
             BetaDiagnostics.Write("HID.Closed", new { DevicePath });
         _writeStream?.Dispose();
         _writeStream = null;

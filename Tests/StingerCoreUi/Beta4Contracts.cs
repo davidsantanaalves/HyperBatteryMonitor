@@ -14,7 +14,6 @@ internal static class Beta4Contracts
         if (!value) throw new InvalidOperationException(message);
     }
     private static object? Get(object target, string name) => target.GetType().GetField(name, Flags)!.GetValue(target);
-    private static void Set(object target, string name, object? value) => target.GetType().GetField(name, Flags)!.SetValue(target, value);
     private static object? Call(object target, string name, params object?[] args) => target.GetType().GetMethod(name, Flags)!.Invoke(target, args);
     private static bool Selected(Control card) => (bool)card.GetType().GetProperty("Selected")!.GetValue(card)!;
     private static Form Dialog(SettingsForm owner, Func<DeviceMonitoringMode, Task<bool>> save)
@@ -76,7 +75,7 @@ internal static class Beta4Contracts
 
     private static void OfflineChoices()
     {
-        using var owner = new SettingsForm(new AppSettings());
+        using var owner = new SettingsForm(Program.OfflineProfile(new AppSettings()));
         using var modal = Dialog(owner, _ => Task.FromResult(true));
         var cards = (Control[])Get(modal, "_powerChoices")!;
         Check(cards.Length == 4, "four Auto Power-Off choices");
@@ -90,7 +89,7 @@ internal static class Beta4Contracts
 
     private static void SaveLifecycle()
     {
-        using var owner = new SettingsForm(new AppSettings());
+        using var owner = new SettingsForm(Program.OfflineProfile(new AppSettings()));
         int saves = 0;
         using (var cancelled = Dialog(owner, _ => { saves++; return Task.FromResult(true); }))
         {
@@ -108,12 +107,15 @@ internal static class Beta4Contracts
     private static string Tooltip(AppSettings settings, IHyperXDevice? device)
     {
         using var notify = new NotifyIcon();
+        if (settings.Theme == AppTheme.System) settings.Theme = AppTheme.Light;
         var context = (HyperXBatteryMonitorApplicationContext)RuntimeHelpers.GetUninitializedObject(typeof(HyperXBatteryMonitorApplicationContext));
-        Set(context, "_settings", settings);
-        Set(context, "_device", device);
-        Set(context, "_notifyIcon", notify);
-        Set(context, "_batteryRemainingTimeEstimator", new BatteryRemainingTimeEstimator(BatteryHistoryData.CreateCurrent()));
-        Call(context, "UpdateNotifyIconTooltip");
+        Program.Set(context, "_settings", settings);
+        Program.Set(context, "_device", device);
+        Program.Set(context, "_notifyIcon", notify);
+        Program.Set(context, "_batteryRemainingTimeEstimator", new BatteryRemainingTimeEstimator(BatteryHistoryData.CreateCurrent()));
+        Call(context, "UpdateTray");
+        (Get(context, "_blinkTimer") as IDisposable)?.Dispose();
+        (Get(context, "_currentApplicationIcon") as IDisposable)?.Dispose();
         return notify.Text;
     }
 
@@ -123,14 +125,17 @@ internal static class Beta4Contracts
         foreach (AppLanguage language in Enum.GetValues<AppLanguage>())
         {
             var settings = new AppSettings { SelectedDevice = "HyperX Cloud III", Language = language, RuntimeAutoPowerOffMinutes = 20 };
-            Set(driver, "_isConnected", true);
-            Set(driver, "_battery", 80);
-            Set(driver, "_isMicrophoneMuteStateKnown", true);
+            Program.Set(driver, "_isConnected", true);
+            Program.Set(driver, "_battery", 80);
+            Program.Set(driver, "_isMicrophoneMuteStateKnown", true);
             string live = Tooltip(settings, driver);
             Check(live.Length <= 127 && live.Contains("80%"), "live tooltip length/state " + language);
-            Set(driver, "_isConnected", false);
+            Program.Set(driver, "_isConnected", false);
             string offline = Tooltip(settings, driver);
-            Check(offline.Length <= 127 && offline.Contains("...") && !offline.Contains("80%"), "stale offline tooltip " + language);
+            string expectedOffline = $"{Localization.DeviceDisplayName(settings.SelectedDevice, language)}\n" +
+                $"{Localization.Get("Disconnected", language)}\n" +
+                $"{Localization.Get("SidebarMonitoringMode", language)}: {Localization.Get("MonitoringModeListenOnly", language)}";
+            Check(offline == expectedOffline && offline.Length <= 127 && !offline.Contains("80%"), "offline tooltip " + language);
             settings.SelectedDevice = "HyperX Cloud Flight Wireless";
             string unsupported = Tooltip(settings, null);
             Check(!unsupported.Contains(Localization.Get("SidebarAutoPowerOff", language) + ":"), "unsupported Auto Power-Off tooltip " + language);
@@ -147,8 +152,8 @@ internal static class Beta4Contracts
             baseType.GetField(pair.Item1, Flags)!.SetValue(driver, pair.Item2);
         var settings = new AppSettings { SelectedDevice = "HyperX Cloud Stinger Core Wireless + 7.1", Language = AppLanguage.English };
         using var receiver = HyperXDeviceManager.CreateDevice(settings.SelectedDevice)!;
-        Set(receiver, "_active", driver);
-        Set(receiver, "_verified", true);
+        Program.Set(receiver, "_active", driver);
+        Program.Set(receiver, "_verified", true);
         string text = Tooltip(settings, receiver);
         Check(text.Contains(Localization.Get("SidebarMicrophone", settings.Language)) && text.Contains(Localization.Get("MicrophoneMuted", settings.Language)), "DTS capability omitted from tooltip");
     }

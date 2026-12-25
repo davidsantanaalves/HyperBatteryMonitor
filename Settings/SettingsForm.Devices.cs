@@ -40,9 +40,9 @@ public sealed partial class SettingsForm : Form
             return;
         }
 
-        UnsubscribeFromDeviceStatusEvents(_device);
         IHyperXDevice? previewDevice = HyperXDeviceManager.CreateDevice(_pendingSelectedDevice,
-            GetPendingDeviceMonitoringMode());
+            _pendingDeviceMonitoringModes.GetValueOrDefault(
+                HyperXDeviceManager.GetSelectionModelName(_pendingSelectedDevice)));
         _device = previewDevice;
         _isCharging = false;
         _batteryRemainingTime = null;
@@ -50,9 +50,9 @@ public sealed partial class SettingsForm : Form
         if (previewDevice == null)
             return;
 
-        _devicePreviewRemainingTimeEstimator ??= new BatteryRemainingTimeEstimator(
-            new SettingsManager().LoadBatteryHistory());
-        BatteryMonitor previewMonitor = new(previewDevice, GetPendingDeviceMonitoringMode());
+        // A preview never observes discharge, so its session confidence is always zero.
+        _devicePreviewRemainingTimeEstimator ??= new BatteryRemainingTimeEstimator(BatteryHistoryData.CreateCurrent());
+        BatteryMonitor previewMonitor = new(previewDevice, GetPendingDeviceMonitoringMode(), callback => BeginInvoke(callback));
 
         previewMonitor.BatteryChanged += DevicePreviewMonitor_BatteryChanged;
         previewMonitor.ConnectionChanged += DevicePreviewMonitor_ConnectionChanged;
@@ -81,44 +81,21 @@ public sealed partial class SettingsForm : Form
             _devicePreviewMonitor = null;
         }
 
-        if (!ReferenceEquals(_device, _runtimeDevice))
-        {
-            UnsubscribeFromDeviceStatusEvents(_device);
-            _device = _runtimeDevice;
-            SubscribeToDeviceStatusEvents(_device);
-        }
+        _device = _runtimeDevice;
 
         _isCharging = _runtimeIsCharging;
         _batteryRemainingTime = _runtimeBatteryRemainingTime;
     }
 
-    private void SubscribeToDeviceStatusEvents(IHyperXDevice? device)
-    {
-        if (device == null)
-            return;
-
-        device.BatteryChanged += Device_BatteryChanged;
-        device.MicrophoneMuteChanged += Device_MicrophoneMuteChanged;
-        if (device is IMicrophoneMuteStateInvalidationSource mute)
-            mute.MicrophoneMuteStateInvalidated += Device_MicrophoneMuteStateInvalidated;
-    }
-
-    private void UnsubscribeFromDeviceStatusEvents(IHyperXDevice? device)
-    {
-        if (device == null)
-            return;
-
-        device.BatteryChanged -= Device_BatteryChanged;
-        device.MicrophoneMuteChanged -= Device_MicrophoneMuteChanged;
-        if (device is IMicrophoneMuteStateInvalidationSource mute)
-            mute.MicrophoneMuteStateInvalidated -= Device_MicrophoneMuteStateInvalidated;
-    }
-
     private void DevicePreviewMonitor_BatteryChanged(object? sender, int battery) =>
         RefreshDevicePreviewStatus(sender);
 
-    private void DevicePreviewMonitor_ConnectionChanged(object? sender, bool connected) =>
+    private void DevicePreviewMonitor_ConnectionChanged(object? sender, bool connected)
+    {
+        if (!ReferenceEquals(sender, _devicePreviewMonitor)) return;
+        _isCharging = connected && _device?.IsCharging == true;
         RefreshDevicePreviewStatus(sender);
+    }
 
     private void DevicePreviewMonitor_MicrophoneMuteChanged(object? sender, bool muted) =>
         RefreshDevicePreviewStatus(sender);
@@ -126,47 +103,22 @@ public sealed partial class SettingsForm : Form
     private void DevicePreviewMonitor_MicrophoneMuteStateInvalidated(object? sender, EventArgs e) =>
         RefreshDevicePreviewStatus(sender);
 
-    private void Device_MicrophoneMuteStateInvalidated(object? sender, EventArgs e) =>
-        Device_MicrophoneMuteChanged(sender, false);
-
     private void DevicePreviewMonitor_ChargingChanged(object? sender, bool charging)
     {
-        if (IsDisposed || !IsHandleCreated)
-            return;
-
-        if (InvokeRequired)
-        {
-            BeginInvoke(new Action(() => DevicePreviewMonitor_ChargingChanged(sender, charging)));
-            return;
-        }
-
-        if (!ReferenceEquals(sender, _devicePreviewMonitor))
-            return;
-
+        if (!ReferenceEquals(sender, _devicePreviewMonitor)) return;
         _isCharging = charging;
-        RefreshDeviceStatus();
+        RefreshDevicePreviewStatus(sender);
     }
 
     private void RefreshDevicePreviewStatus(object? sender)
     {
-        if (IsDisposed || !IsHandleCreated)
-            return;
-
-        if (InvokeRequired)
-        {
-            BeginInvoke(new Action(() => RefreshDevicePreviewStatus(sender)));
-            return;
-        }
-
-        if (!ReferenceEquals(sender, _devicePreviewMonitor))
-            return;
-
-        RefreshDeviceStatus();
+        if (!IsDisposed && !Disposing && ReferenceEquals(sender, _devicePreviewMonitor))
+            RefreshDeviceStatus();
     }
 
     private void RefreshDeviceStatus()
     {
-        bool selected = _deviceSelector.SelectedIndex > 0;
+        bool selected = !string.IsNullOrWhiteSpace(_pendingSelectedDevice);
         bool connected = selected && _device?.IsConnected == true && _device.Battery >= 0 && _device.Battery <= 100;
 
         if (_devicePreviewMonitor != null)
@@ -177,48 +129,6 @@ public sealed partial class SettingsForm : Form
                 ? null
                 : _devicePreviewRemainingTimeEstimator?.EstimateRemaining(
                     _pendingSelectedDevice, _device?.Battery ?? -1, connected, _isCharging);
-        }
-
-        // The main Device page no longer displays the legacy status card.
-        // Keep these updates conditional so device selection/status refreshes
-        // continue to update the sidebar and information cards without
-        // dereferencing controls that are not created on the new layout.
-        if (_deviceStatusLabel != null)
-        {
-            _deviceStatusLabel.Text = connected ? L("Connected") : selected ? L("Disconnected") : L("UnknownHeadphones");
-            _deviceStatusLabel.Visible = true;
-        }
-        if (_deviceStatusDescriptionLabel != null)
-        {
-            _deviceStatusDescriptionLabel.Text = connected ? L("ConnectedDescription") : selected ? L("DisconnectedDescription") : L("UnknownDeviceDescription");
-            _deviceStatusDescriptionLabel.Visible = true;
-        }
-        if (_batteryValueLabel != null)
-            _batteryValueLabel.Text = connected ? $"{Math.Clamp(_device!.Battery, 0, 100)}%" : L("BatteryNA");
-        if (_chargingLabel != null)
-        {
-            _chargingLabel.Text = _isCharging ? L("ChargingStatus") : string.Empty;
-            _chargingLabel.Visible = connected && _isCharging;
-        }
-
-        Color primaryText = EffectiveTheme == AppTheme.Dark ? Color.WhiteSmoke : LightText;
-        Color secondaryText = EffectiveTheme == AppTheme.Dark ? DarkSecondary : LightSecondary;
-        if (_deviceStatusLabel != null) _deviceStatusLabel.ForeColor = primaryText;
-        if (_deviceStatusDescriptionLabel != null) _deviceStatusDescriptionLabel.ForeColor = secondaryText;
-        if (_batteryValueLabel != null) _batteryValueLabel.ForeColor = primaryText;
-        if (_chargingLabel != null) _chargingLabel.ForeColor = secondaryText;
-        if (_batteryIcon != null)
-        {
-            _batteryIcon.Connected = connected;
-            _batteryIcon.Battery = connected && _device != null ? Math.Clamp(_device.Battery, 0, 100) : 0;
-            _batteryIcon.DarkMode = EffectiveTheme == AppTheme.Dark;
-            _batteryIcon.Charging = connected && _isCharging;
-            _batteryIcon.Invalidate();
-        }
-        if (_deviceStatusDot != null)
-        {
-            _deviceStatusDot.Connected = connected;
-            _deviceStatusDot.Invalidate();
         }
 
         UpdateSidebarDeviceStatus(selected, connected);
@@ -243,7 +153,7 @@ public sealed partial class SettingsForm : Form
         if (_sidebarDeviceCard == null)
             return;
 
-        string deviceName = _deviceSelector?.SelectedDeviceName ?? string.Empty;
+        string deviceName = _pendingSelectedDevice;
         string normalized = string.IsNullOrWhiteSpace(deviceName)
             ? string.Empty
             : HyperXDeviceManager.NormalizeSupportedDeviceName(deviceName);
@@ -281,12 +191,6 @@ public sealed partial class SettingsForm : Form
             : selected ? L("Disconnected") : L("SidebarUnknown");
         _sidebarStatusDot.Connected = connected;
         _sidebarStatusDot.Invalidate();
-
-        _sidebarBatteryIcon.Connected = connected;
-        _sidebarBatteryIcon.Battery = connected && _device != null ? Math.Clamp(_device.Battery, 0, 100) : 0;
-        _sidebarBatteryIcon.Charging = connected && _isCharging;
-        _sidebarBatteryIcon.DarkMode = EffectiveTheme == AppTheme.Dark;
-        _sidebarBatteryIcon.Invalidate();
 
         if (connected)
         {
@@ -336,7 +240,7 @@ public sealed partial class SettingsForm : Form
             : FormatSidebarAutoPowerOff(ReferenceEquals(_device, _runtimeDevice)
                 ? _settings.RuntimeAutoPowerOffMinutes : _autoPowerOffCurrent);
         _sidebarMonitoringLabel.Text = selected
-            ? L(GetPendingDeviceMonitoringMode() == DeviceMonitoringMode.ListenOnly
+            ? L(HyperXDeviceManager.DisplayMode(GetPendingDeviceMonitoringMode(), _device) == DeviceMonitoringMode.ListenOnly
                 ? "MonitoringModeListenOnly" : "MonitoringModePolling")
             : L("SidebarWaiting");
         ReflowSidebarSummary(microphoneMonitoringSupported, powerOffSupported, selected);
@@ -351,8 +255,9 @@ public sealed partial class SettingsForm : Form
         if (string.Equals(_sidebarImageFileName, imageFile, StringComparison.OrdinalIgnoreCase))
             return;
         _sidebarImageFileName = imageFile;
-        _sidebarDeviceImage.Image?.Dispose();
+        var previous = _sidebarDeviceImage.Image;
         _sidebarDeviceImage.Image = null;
+        previous?.Dispose();
 
         if (!string.IsNullOrWhiteSpace(imageFile))
         {
@@ -467,184 +372,57 @@ public sealed partial class SettingsForm : Form
         return titleHeight + ScaleUi(1) + valueHeight;
     }
 
-    private void UpdateSidebarMicrophoneIcon(bool dark, bool useMuteIcon)
-    {
-        if (_sidebarMicrophoneIcon == null ||
-            (_sidebarMicrophoneIconDark == dark &&
-             _sidebarMicrophoneIconUsesMuteAsset == useMuteIcon))
-        {
-            return;
-        }
-
-        Image? previous = _sidebarMicrophoneIcon.Image;
-        _sidebarMicrophoneIcon.Image = null;
-        previous?.Dispose();
-
-        string themePrefix = dark ? "dark" : "light";
-        string iconName = useMuteIcon ? MicrophoneMutedIconAssetName : MicrophoneOpenIconAssetName;
-        string path = AssetPaths.GetThemeIconPath(
-            dark,
-            $"{themePrefix}_{iconName}-{SidebarMicrophoneIconLogicalSize}x{SidebarMicrophoneIconLogicalSize}.png");
-
-        if (File.Exists(path))
-        {
-            try
-            {
-                using Image source = Image.FromFile(path);
-                _sidebarMicrophoneIcon.Image = new Bitmap(source);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"Could not load microphone icon '{path}': {ex.Message}");
-                _sidebarMicrophoneIcon.Image = null;
-            }
-        }
-
-        _sidebarMicrophoneIconDark = dark;
-        _sidebarMicrophoneIconUsesMuteAsset = useMuteIcon;
-    }
-
     private void UpdateDeviceInformation()
     {
         if (_wirelessTechnologyValueLabel == null) return;
 
-        string device = _deviceSelector?.SelectedDeviceName ?? string.Empty;
+        string device = _pendingSelectedDevice;
         string normalized = string.IsNullOrWhiteSpace(device)
             ? string.Empty
             : HyperXDeviceManager.NormalizeSupportedDeviceName(device);
 
-        string[] values = normalized switch
+        const string na = "DeviceInformationNA";
+        var (technology, connection, range, battery, chargeTime) = normalized switch
         {
-            "HyperX Cloud III (Receiver 0FCC)" => new[]
-            {
-                L("Cloud3Wireless_WirelessTechnology"),
-                L("Cloud3Wireless_ConnectionMethod"),
-                L("Cloud3Wireless_Range"),
-                L("Cloud3Wireless_Battery"),
-                L("Cloud3Wireless_ChargeTime")
-            },
-            "HyperX Cloud III" => new[]
-            {
-                L("Cloud3Wireless_WirelessTechnology"),
-                L("Cloud3Wireless_ConnectionMethod"),
-                L("Cloud3Wireless_Range"),
-                L("Cloud3Wireless_Battery"),
-                L("Cloud3Wireless_ChargeTime")
-            },
-            "HyperX Cloud III S (Receiver 02CC)" => new[]
-            {
-                L("Cloud3S_WirelessTechnology"),
-                L("Cloud3S_ConnectionMethod"),
-                L("Cloud3S_Range"),
-                L("Cloud3S_Battery"),
-                L("Cloud3S_ChargeTime")
-            },
-            "HyperX Cloud III S" => new[]
-            {
-                L("Cloud3S_WirelessTechnology"),
-                L("Cloud3S_ConnectionMethod"),
-                L("Cloud3S_Range"),
-                L("Cloud3S_Battery"),
-                L("Cloud3S_ChargeTime")
-            },
-            "HyperX Cloud 2 Core" => new[]
-            {
-                L("Cloud2Core_WirelessTechnology"),
-                L("Cloud2Core_ConnectionMethod"),
-                L("Cloud2Core_Range"),
-                L("Cloud2Core_Battery"),
-                L("Cloud2Core_ChargeTime")
-            },
-            "HyperX Cloud Alpha" => new[]
-            {
-                L("CloudAlpha_WirelessTechnology"),
-                L("CloudAlpha_ConnectionMethod"),
-                L("CloudAlpha_Range"),
-                L("CloudAlpha_Battery"),
-                L("CloudAlpha_ChargeTime")
-            },
-            "HyperX Cloud Stinger 2" => new[]
-            {
-                L("CloudStinger2_WirelessTechnology"),
-                L("CloudStinger2_ConnectionMethod"),
-                L("CloudStinger2_Range"),
-                L("CloudStinger2_Battery"),
-                L("CloudStinger2_ChargeTime")
-            },
-            "HyperX Cloud Flight S" => new[]
-            {
-                L("CloudFlightS_WirelessTechnology"),
-                L("CloudFlightS_ConnectionMethod"),
-                L("CloudFlightS_Range"),
-                L("CloudFlightS_Battery"),
-                L("CloudFlightS_ChargeTime")
-            },
-            "HyperX Cloud Flight Wireless" => new[]
-            {
-                L("CloudFlightWireless_WirelessTechnology"),
-                L("CloudFlightWireless_ConnectionMethod"),
-                L("CloudFlightWireless_Range"),
-                L("CloudFlightWireless_Battery"),
-                L("CloudFlightWireless_ChargeTime")
-            },
-            "HyperX Cloud Stinger Core Wireless + 7.1" => new[]
-            {
-                L("CloudStingerCoreWireless_WirelessTechnology"),
-                L("CloudStingerCoreWireless_ConnectionMethod"),
-                L("CloudStingerCoreWireless_Range"),
-                L("CloudStingerCoreWireless_Battery"),
-                L("CloudStingerCoreWireless_ChargeTime")
-            },
-            "HyperX Cloud Flight 2" => new[]
-            {
-                L("CloudFlight2_WirelessTechnology"),
-                L("CloudFlight2_ConnectionMethod"),
-                L("CloudFlight2_Range"),
-                L("CloudFlight2_Battery"),
-                L("CloudFlight2_ChargeTime")
-            },
-            "HyperX Cloud Stinger 3 Wireless" => new[]
-            {
-                L("DeviceInformationNA"),
-                L("DeviceInformationNA"),
-                L("DeviceInformationNA"),
-                L("DeviceInformationNA"),
-                L("DeviceInformationNA")
-            },
-            "HyperX Cloud Mix 2" => new[]
-            {
-                L("CloudMix2_WirelessTechnology"),
-                L("CloudMix2_ConnectionMethod"),
-                L("CloudMix2_Range"),
-                L("CloudMix2_Battery"),
-                L("CloudMix2_ChargeTime")
-            },
-            _ => new[]
-            {
-                L("DeviceInformationNA"),
-                L("DeviceInformationNA"),
-                L("DeviceInformationNA"),
-                L("DeviceInformationNA"),
-                L("DeviceInformationNA")
-            }
+            "HyperX Cloud III (Receiver 0FCC)" or "HyperX Cloud III" =>
+                ("Cloud3Wireless_WirelessTechnology", "Cloud3Wireless_ConnectionMethod", "Cloud3Wireless_Range",
+                 "Cloud3Wireless_Battery", "Cloud3Wireless_ChargeTime"),
+            "HyperX Cloud III S (Receiver 02CC)" or "HyperX Cloud III S" =>
+                ("Cloud3S_WirelessTechnology", "Cloud3S_ConnectionMethod", "Cloud3S_Range",
+                 "Cloud3S_Battery", "Cloud3S_ChargeTime"),
+            "HyperX Cloud 2 Core" =>
+                ("Cloud2Core_WirelessTechnology", "Cloud2Core_ConnectionMethod", "Cloud2Core_Range",
+                 "Cloud2Core_Battery", "Cloud2Core_ChargeTime"),
+            "HyperX Cloud Alpha" =>
+                ("CloudAlpha_WirelessTechnology", "CloudAlpha_ConnectionMethod", "CloudAlpha_Range",
+                 "CloudAlpha_Battery", "CloudAlpha_ChargeTime"),
+            "HyperX Cloud Stinger 2" =>
+                ("CloudStinger2_WirelessTechnology", "CloudStinger2_ConnectionMethod", "CloudStinger2_Range",
+                 "CloudStinger2_Battery", "CloudStinger2_ChargeTime"),
+            "HyperX Cloud Flight S" =>
+                ("CloudFlightS_WirelessTechnology", "CloudFlightS_ConnectionMethod", "CloudFlightS_Range",
+                 "CloudFlightS_Battery", "CloudFlightS_ChargeTime"),
+            "HyperX Cloud Flight Wireless" =>
+                ("CloudFlightWireless_WirelessTechnology", "CloudFlightWireless_ConnectionMethod", "CloudFlightWireless_Range",
+                 "CloudFlightWireless_Battery", "CloudFlightWireless_ChargeTime"),
+            "HyperX Cloud Stinger Core Wireless + 7.1" =>
+                ("CloudStingerCoreWireless_WirelessTechnology", "CloudStingerCoreWireless_ConnectionMethod", "CloudStingerCoreWireless_Range",
+                 "CloudStingerCoreWireless_Battery", "CloudStingerCoreWireless_ChargeTime"),
+            "HyperX Cloud Flight 2" =>
+                ("CloudFlight2_WirelessTechnology", "CloudFlight2_ConnectionMethod", "CloudFlight2_Range",
+                 "CloudFlight2_Battery", "CloudFlight2_ChargeTime"),
+            "HyperX Cloud Mix 2" =>
+                ("CloudMix2_WirelessTechnology", "CloudMix2_ConnectionMethod", "CloudMix2_Range",
+                 "CloudMix2_Battery", "CloudMix2_ChargeTime"),
+            _ => (na, na, na, na, na)
         };
 
-        // Show the actual transport only when a verified Bluetooth battery
-        // session is active. The USB-specific range/lifetime is not applicable.
-        if (_device is BluetoothFallbackDevice bluetooth && bluetooth.IsUsingBluetooth)
-        {
-            values[0] = "Bluetooth";
-            values[1] = "Bluetooth";
-            values[2] = L("DeviceInformationNA");
-            values[3] = L("DeviceInformationNA");
-        }
-
-        _wirelessTechnologyValueLabel.Text = values[0];
-        _connectionMethodValueLabel.Text = values[1];
-        _wirelessRangeValueLabel.Text = values[2];
-        _batteryLifeValueLabel.Text = values[3];
-        _chargeTimeValueLabel.Text = values[4];
+        bool bluetooth = _device is BluetoothFallbackDevice { IsUsingBluetooth: true };
+        _wirelessTechnologyValueLabel.Text = bluetooth ? "Bluetooth" : L(technology);
+        _connectionMethodValueLabel.Text = bluetooth ? "Bluetooth" : L(connection);
+        _wirelessRangeValueLabel.Text = L(bluetooth ? na : range);
+        _batteryLifeValueLabel.Text = L(bluetooth ? na : battery);
+        _chargeTimeValueLabel.Text = L(chargeTime);
 
         Color valueColor = EffectiveTheme == AppTheme.Dark ? Color.WhiteSmoke : LightText;
         _wirelessTechnologyValueLabel.ForeColor = valueColor;
@@ -655,27 +433,6 @@ public sealed partial class SettingsForm : Form
         UpdateDeviceCapabilities();
     }
 
-    private void Device_BatteryChanged(object? sender, int battery)
-    {
-        if (IsDisposed || !IsHandleCreated) return;
-        if (InvokeRequired)
-        {
-            BeginInvoke(new Action(RefreshDeviceStatus));
-            return;
-        }
-        RefreshDeviceStatus();
-    }
-
-    private void Device_MicrophoneMuteChanged(object? sender, bool muted)
-    {
-        if (IsDisposed || !IsHandleCreated) return;
-        if (InvokeRequired)
-        {
-            BeginInvoke(new Action(RefreshDeviceStatus));
-            return;
-        }
-        RefreshDeviceStatus();
-    }
     private DeviceMonitoringMode GetPendingDeviceMonitoringMode()
     {
         string model = HyperXDeviceManager.GetSelectionModelName(_pendingSelectedDevice);
@@ -683,7 +440,8 @@ public sealed partial class SettingsForm : Form
             return DeviceMonitoringMode.Polling;
         if (_pendingDeviceMonitoringModes.TryGetValue(model, out DeviceMonitoringMode chosen))
             return chosen;
-        return string.Equals(model, "HyperX Cloud III", StringComparison.OrdinalIgnoreCase)
+        return _device?.ProductId != 0x0FCC &&
+            string.Equals(model, "HyperX Cloud III", StringComparison.OrdinalIgnoreCase)
             ? DeviceMonitoringMode.ListenOnly : DeviceMonitoringMode.Polling;
     }
 

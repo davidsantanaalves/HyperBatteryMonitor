@@ -1,3 +1,4 @@
+using HyperXBatteryTray.Diagnostics;
 using HyperXBatteryTray.Hid;
 
 namespace HyperXBatteryTray.Devices;
@@ -17,8 +18,10 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
     private readonly object _autoPowerOffRequestLock = new();
     private readonly SemaphoreSlim _autoPowerOffGate = new(1, 1);
 
+    private readonly object _readerGate = new();
     private CancellationTokenSource? _readerCancellation;
     private Task? _readerTask;
+    private Task _readerCleanup = Task.CompletedTask;
     private TaskCompletionSource<int>? _batteryRequest;
     private TaskCompletionSource<bool>? _chargeStatusRequest;
     private TaskCompletionSource<bool>? _microphoneMuteRequest;
@@ -27,19 +30,23 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
     private readonly object _reportRequestLock = new();
     private TaskCompletionSource<byte[]>? _reportRequest;
     private Func<byte[], bool>? _reportMatcher;
-    private volatile bool _usesCorrelatedReports;
 
-    private int _battery = -1;
+    private volatile int _battery = -1;
     private bool _isCharging;
     private bool _isMicrophoneMuted;
     private bool _isMicrophoneMuteStateKnown;
-    private bool _isConnected;
-    private bool _listenOnlyMonitoring;
-    private bool _passiveRfConnected;
+    private volatile bool _isConnected;
+    public bool ListenOnlyMonitoring { get; private set; }
 
-    public bool IsListening => _listenOnlyMonitoring && _isConnected &&
+    private int _generation;
+    public int SessionGeneration => Volatile.Read(ref _generation);
+
+    public bool IsListening => ListenOnlyMonitoring && _isConnected &&
         _readerTask is { IsCompleted: false };
-    public bool SupportsEventDrivenBattery => _listenOnlyMonitoring && SupportsUnsolicitedBatteryNotifications;
+    public virtual bool SupportsEventDrivenBattery => ListenOnlyMonitoring;
+
+    protected void ReportPhysicalConnection(bool connected) =>
+        PhysicalConnectionChanged?.Invoke(this, connected);
     public event EventHandler<bool>? PhysicalConnectionChanged;
     public event EventHandler? HidReaderStopped;
 
@@ -47,24 +54,24 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
     {
         if (!UsesContinuousReader || !SupportsUnsolicitedBatteryNotifications)
             throw new InvalidOperationException("HID notifications are not supported by this driver.");
-        _listenOnlyMonitoring = true;
+        ListenOnlyMonitoring = true;
     }
 
     protected void ReportPassiveDisconnect()
     {
-        if (!_listenOnlyMonitoring)
+        if (!ListenOnlyMonitoring)
         {
             Disconnect();
             return;
         }
-        _passiveRfConnected = false;
+        Interlocked.Increment(ref _generation);
+        CancelPendingRequests();
         SetBatteryUnavailable();
         UpdateChargingState(false);
         _isMicrophoneMuted = false;
         _isMicrophoneMuteStateKnown = false;
         PhysicalConnectionChanged?.Invoke(this, false);
     }
-
 
     protected HyperXBatteryDeviceBase(HyperXDeviceDefinition definition)
     {
@@ -101,7 +108,7 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
 
     public ushort ProductId => Definition.ProductId;
 
-    public bool IsConnected => _isConnected;
+    public bool IsConnected => _isConnected && (!ListenOnlyMonitoring || Battery >= 0);
 
     public int Battery => _battery;
 
@@ -122,8 +129,8 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
 
     public bool Connect()
     {
-        if (_isConnected)
-            return true;
+        if (_isConnected) return true;
+        if (_readerTask is { IsCompleted: false }) return false;
 
         string? devicePath = _selectedHidEndpoint ?? HidConnection.FindDevice(Definition);
 
@@ -132,19 +139,18 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
 
         try
         {
-            if (!_connection.Open(devicePath))
+            if (!_connection.Open(devicePath, UsesContinuousReader))
                 return false;
 
             _isConnected = true;
-            _passiveRfConnected = false;
             _isMicrophoneMuted = false;
             _isMicrophoneMuteStateKnown = false;
 
             if (UsesContinuousReader)
             {
-                _readerCancellation = new CancellationTokenSource();
-                CancellationToken token = _readerCancellation.Token;
-                _readerTask = Task.Run(() => ReaderLoopAsync(token));
+                var owner = new CancellationTokenSource();
+                _readerCancellation = owner;
+                _readerTask = Task.Run(() => ReaderLoopAsync(owner));
             }
 
             return true;
@@ -154,7 +160,6 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
             _connection.Close();
             _readerCancellation?.Dispose();
             _readerCancellation = null;
-            _readerTask = null;
             _isConnected = false;
             return false;
         }
@@ -162,21 +167,17 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
 
     public virtual void Disconnect()
     {
-        _isConnected = false;
-        _passiveRfConnected = false;
-
-        CancelPendingRequests();
-
-        _readerCancellation?.Cancel();
-        _connection.Close();
-        _readerCancellation?.Dispose();
-        _readerCancellation = null;
-        _readerTask = null;
-
-        UpdateChargingState(false);
-        _isMicrophoneMuted = false;
-        _isMicrophoneMuteStateKnown = false;
-        SetBatteryUnavailable();
+        lock (_readerGate)
+        {
+            _isConnected = false;
+            Interlocked.Increment(ref _generation);
+            if (_readerCancellation is { IsCancellationRequested: false }) _readerCleanup = _readerCancellation.CancelAsync();
+            CancelPendingRequests();
+            _connection.Close();
+            UpdateChargingState(false);
+            ResetMicrophoneMuteState();
+            SetBatteryUnavailable();
+        }
     }
 
     public virtual async Task<int?> QueryBatteryAsync(
@@ -314,10 +315,14 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
         if (!SupportsAutoPowerOff || !IsConnected || !UsesContinuousReader)
             return null;
 
+        int generation = SessionGeneration;
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         await _autoPowerOffGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await QueryAutoPowerOffCoreAsync(cancellationToken).ConfigureAwait(false);
+            if (generation != SessionGeneration) return null;
+            int? value = await QueryAutoPowerOffCoreAsync(cancellationToken).ConfigureAwait(false);
+            return generation == SessionGeneration ? value : null;
         }
         finally
         {
@@ -335,23 +340,30 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
         if (command == null)
             return false;
 
+        int generation = SessionGeneration;
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         await _autoPowerOffGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!IsConnected)
-                return false;
-
-            HyperXBatteryTray.Diagnostics.BetaDiagnostics.Write("HID.AutoPowerOff.WriteRequested", new
-            { Model = Name, Minutes = minutes });
-            Connection.WriteConfigurationReport(command);
+            lock (_readerGate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!IsConnected || generation != SessionGeneration) return false;
+                if (BetaDiagnostics.IsDetailedCaptureActive)
+                    BetaDiagnostics.Write("HID.AutoPowerOff.WriteRequested", new
+                    { Model = Name, Minutes = minutes });
+                Connection.WriteConfigurationReport(command);
+            }
             // Only the final readback proves persistence; no blind retransmission.
             for (int attempt = 1; attempt <= 3; attempt++)
             {
                 await Task.Delay(attempt == 1 ? 250 : 350, cancellationToken).ConfigureAwait(false);
+                if (generation != SessionGeneration) return false;
                 int? confirmed = await QueryAutoPowerOffCoreAsync(cancellationToken).ConfigureAwait(false);
-                HyperXBatteryTray.Diagnostics.BetaDiagnostics.Write("HID.AutoPowerOff.WriteVerification", new
-                { Model = Name, RequestedMinutes = minutes, ActualMinutes = confirmed, Attempt = attempt });
-                if (confirmed == minutes) return true;
+                if (BetaDiagnostics.IsDetailedCaptureActive)
+                    BetaDiagnostics.Write("HID.AutoPowerOff.WriteVerification", new
+                    { Model = Name, RequestedMinutes = minutes, ActualMinutes = confirmed, Attempt = attempt });
+                if (confirmed == minutes) return generation == SessionGeneration;
             }
             return false;
         }
@@ -361,7 +373,7 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
         }
         catch (Exception ex)
         {
-            HyperXBatteryTray.Diagnostics.BetaDiagnostics.WriteError("HID.AutoPowerOff.WriteException", ex);
+            BetaDiagnostics.WriteError("HID.AutoPowerOff.WriteException", ex);
             return false;
         }
         finally
@@ -387,16 +399,18 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
             Connection.Write(command);
             int? value = await WaitForResponseAsync(pending, cancellationToken)
                 .ConfigureAwait(false);
-            HyperXBatteryTray.Diagnostics.BetaDiagnostics.Write("HID.AutoPowerOff.Read", new
-            { Model = Name, Minutes = value, Responded = value.HasValue });
+            if (BetaDiagnostics.IsDetailedCaptureActive)
+                BetaDiagnostics.Write("HID.AutoPowerOff.Read", new
+                { Model = Name, Minutes = value, Responded = value.HasValue });
             return value;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            BetaDiagnostics.WriteError("HID.AutoPowerOff.ReadException", ex);
             return null;
         }
         finally
@@ -416,7 +430,7 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
         Func<byte[], bool> matchesResponse,
         CancellationToken cancellationToken)
     {
-        if (!IsConnected || !UsesContinuousReader)
+        if (!_isConnected || !UsesContinuousReader)
             return null;
 
         var response = new TaskCompletionSource<byte[]>(
@@ -427,7 +441,6 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
             if (_reportRequest != null)
                 throw new InvalidOperationException("A HID status request is already pending.");
 
-            _usesCorrelatedReports = true;
             _reportRequest = response;
             _reportMatcher = matchesResponse;
         }
@@ -531,50 +544,50 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
         return false;
     }
 
-    private async Task ReaderLoopAsync(
-        CancellationToken cancellationToken)
+    private async Task ReaderLoopAsync(CancellationTokenSource owner)
     {
+        CancellationToken token = owner.Token;
         try
         {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
+            while (!token.IsCancellationRequested)
             {
-                byte[]? report = await _connection.ReadAsync(
-                    cancellationToken);
-
-                if (_usesCorrelatedReports && cancellationToken.IsCancellationRequested)
-                    break;
-
-                if (report is null || report.Length == 0)
+                byte[]? report = await _connection.ReadAsync(token).ConfigureAwait(false);
+                if (report is not { Length: > 0 }) break;
+                lock (_readerGate)
                 {
-                    // A passive reader must not spin on USB end-of-stream.
-                    if (_listenOnlyMonitoring && !cancellationToken.IsCancellationRequested)
-                        break;
-                    continue;
+                    if (token.IsCancellationRequested) break;
+                    ProcessInputReport(report);
                 }
-
-                ProcessInputReport(report);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (IOException)
-            {
-                break;
-            }
-            catch
-            {
-                if (cancellationToken.IsCancellationRequested || _listenOnlyMonitoring)
-                    break;
             }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            BetaDiagnostics.WriteError(
+                ex is IOException ? "HID.ReaderIoError" : "HID.ReaderError", ex);
         }
         finally
         {
-            if (_listenOnlyMonitoring && !cancellationToken.IsCancellationRequested)
-                HidReaderStopped?.Invoke(this, EventArgs.Empty);
+            bool failed;
+            lock (_readerGate)
+            {
+                failed = !token.IsCancellationRequested;
+                _readerCancellation = null;
+            }
+            try
+            {
+                await _readerCleanup.ConfigureAwait(false);
+                if (failed)
+                {
+                    try { Disconnect(); }
+                    finally { HidReaderStopped?.Invoke(this, EventArgs.Empty); }
+                }
+            }
+            catch (Exception ex)
+            {
+                BetaDiagnostics.WriteError("HID.ReaderStoppedHandlerError", ex);
+            }
+            finally { owner.Dispose(); }
         }
     }
 
@@ -755,32 +768,19 @@ public abstract class HyperXBatteryDeviceBase : IHyperXDevice, ISelectableHidEnd
         CancellationToken cancellationToken)
         where T : struct
     {
-        using var timeoutCancellation =
-            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-
-        timeoutCancellation.CancelAfter(QueryTimeout);
-
-        try
-        {
-            return await response.Task.WaitAsync(timeoutCancellation.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            return null;
-        }
+        try { return await response.Task.WaitAsync(QueryTimeout, cancellationToken).ConfigureAwait(false); }
+        catch (TimeoutException) { return null; }
+        catch (OperationCanceledException) { return null; }
     }
 
     protected void UpdateBattery(int battery)
     {
-        if (_listenOnlyMonitoring && !_passiveRfConnected && battery is >= 0 and <= 100)
-        {
-            _passiveRfConnected = true;
-            PhysicalConnectionChanged?.Invoke(this, true);
-        }
         if (_battery == battery)
             return;
 
+        bool powerOn = ListenOnlyMonitoring && _battery < 0 && battery is >= 0 and <= 100;
         _battery = battery;
+        if (powerOn && ProductId != 0x05B7) ReportPhysicalConnection(true);
         BatteryChanged?.Invoke(this, battery);
     }
 

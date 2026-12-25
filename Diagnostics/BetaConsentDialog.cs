@@ -15,7 +15,7 @@ internal sealed class BetaConsentDialog : Form
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
     internal BetaConsentDialog(AppLanguage language, AppTheme theme, bool reviewOnly = false,
-        int? temporaryCaptureHours = null)
+        int? temporaryCaptureHours = null, DateTimeOffset? resumeUntilUtc = null)
     {
         string T(string key) => Localization.Get(key, language);
         bool dark = IsDarkTheme(theme);
@@ -61,13 +61,17 @@ internal sealed class BetaConsentDialog : Form
         // scrollbar, it is only visible when the localized text actually overflows.
         RichTextBox description = new()
         {
-            Text = (temporaryCaptureHours.HasValue
+            Text = (resumeUntilUtc is { } end
+                ? string.Format(T("BetaDiagnosticsResumePrompt"), end.UtcDateTime.ToString("u"),
+                    Math.Max(0, (int)Math.Ceiling((end - DateTimeOffset.UtcNow).TotalMinutes))) +
+                    Environment.NewLine + Environment.NewLine : "") +
+                (temporaryCaptureHours.HasValue
                 ? string.Format(T("BetaDiagnosticsTemporaryConsentBody"), temporaryCaptureHours.Value)
                 : T("BetaDiagnosticsConsentBody")) + Environment.NewLine + Environment.NewLine +
                 T("BetaDiagnosticsCloudSyncNotice"),
             ReadOnly = true, Multiline = true, ScrollBars = RichTextBoxScrollBars.Vertical,
             Dock = DockStyle.Fill, BorderStyle = BorderStyle.None,
-            TabStop = false, DetectUrls = false, ShortcutsEnabled = true,
+            TabStop = resumeUntilUtc.HasValue, DetectUrls = false, ShortcutsEnabled = true,
             BackColor = background, ForeColor = foreground,
             Margin = new Padding(0)
         };
@@ -133,7 +137,7 @@ internal sealed class BetaConsentDialog : Form
         if (ClientSize.Width < requiredClientWidth)
             ClientSize = new Size(requiredClientWidth, ClientSize.Height);
 
-        AcceptButton = agree ?? dismiss;
+        AcceptButton = resumeUntilUtc.HasValue ? dismiss : agree ?? dismiss;
         CancelButton = dismiss;
         Shown += (_, _) =>
         {
@@ -156,7 +160,7 @@ internal sealed class BetaConsentDialog : Form
             description.SelectionLength = 0;
             description.ScrollToCaret();
             descriptionScrollBar.RefreshState();
-            (agree ?? dismiss).Focus();
+            (resumeUntilUtc.HasValue ? dismiss : agree ?? dismiss).Focus();
         };
     }
 

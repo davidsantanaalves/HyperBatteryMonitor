@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using HyperXBatteryTray.Settings;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using static HyperXBatteryTray.InstallationGate;
 
 namespace HyperXBatteryTray.Diagnostics;
 
@@ -17,9 +19,24 @@ internal static class BetaDiagnostics
     private static readonly TimeSpan FlushInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan EssentialRepeatWindow = TimeSpan.FromMinutes(10);
     private static readonly object Gate = new();
-    private static readonly object EssentialGate = new();
+    // Repeat state commits with queue admission under Gate.
     private static readonly Dictionary<string, (DateTimeOffset LastWritten, long Suppressed)> EssentialRepeats = new(StringComparer.Ordinal);
-    private static readonly SemaphoreSlim MaintenanceGate = new(1, 1);
+    // Session mutations take SessionGate before Gate. Event admission never waits on session I/O.
+    private static readonly object SessionGate = new();
+    private static bool _clearing;
+    private static bool _restartAfterDrain;
+    private static bool _revocationPending;
+    private static FileStream? _owner;
+    private static FileStream? _logOwner;
+    private static bool _pruning;
+    private static volatile CaptureSessionState? _activating;
+    private static Task<bool>? _ready;
+    private static long _generation;
+    private static readonly Queue<(DetailedCaptureTransition Kind, int Hours, long Generation)> Transitions = new();
+    private static bool _dispatching;
+    private static TimeSpan DrainTimeout = TimeSpan.FromSeconds(10);
+    private static string? StorageRootOverride { get; set; }
+    private static Func<string, Stream> OpenLog = name => ProfileFile.OpenPrivateLog(name);
     private static Channel<LogEntry>? _channel;
     private static Task? _worker;
     private static long _detailedUntilUtcTicks;
@@ -27,37 +44,142 @@ internal static class BetaDiagnostics
     private static System.Threading.Timer? _detailedDeadlineTimer;
     private static int _detailedDurationHours;
     private static bool _essentialLoggingEnabled;
-    private const int CaptureSessionSchemaVersion = 1;
+    private const int CaptureSessionSchemaVersion = 2;
     private const string CaptureSessionFileName = "detailed-capture-session.json";
 
     // This file holds only the session deadline and consent revision, not HID data
     // or any persistent change to essential diagnostics preferences.
-    private sealed class CaptureSessionState
+    internal sealed record CaptureSessionState
     {
         public CaptureSessionState() { }
 
-        public int SchemaVersion { get; set; }
-        public int ConsentVersion { get; set; }
-        public int DurationHours { get; set; }
-        public long StartedUtcTicks { get; set; }
-        public long DeadlineUtcTicks { get; set; }
+        public long SessionId { get; init; }
+        public int SchemaVersion { get; init; }
+        public int ConsentVersion { get; init; }
+        public int DurationHours { get; init; }
+        public long StartedUtcTicks { get; init; }
+        public long DeadlineUtcTicks { get; init; }
     }
 
-    private static string CaptureSessionPath => Path.Combine(
-        ApplicationRuntime.UserDataDirectory, CaptureSessionFileName);
+    private static string TrustedRoot(string root)
+    {
+        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root) ||
+            root.StartsWith(@"\\?\") || root.StartsWith(@"\\.\") ||
+            Path.GetFullPath(root) != root || Path.GetPathRoot(root) == root)
+            throw new IOException("Invalid diagnostics root.");
+        for (DirectoryInfo? dir = new(root); dir != null; dir = dir.Parent)
+            if (!dir.Exists || (dir.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Untrusted diagnostics root.");
+        return root;
+    }
+
+    private static void CheckDirectory(string path, bool required = false)
+    {
+        if (!required && IsMissing(path)) return;
+        var info = new DirectoryInfo(path);
+        if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Unavailable diagnostics directory.");
+    }
+
+    private static string Profile
+    {
+        get
+        {
+            if (StorageRootOverride != null) return TrustedRoot(StorageRootOverride);
+            string root = TrustedRoot(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+            string directory = Path.Combine(root, ApplicationRuntime.UserDataDirectoryName);
+            CheckDirectory(directory);
+            return directory;
+        }
+    }
+
+    private static string CaptureSessionPath => Path.Combine(Profile, CaptureSessionFileName);
+
+    internal static bool ScopeUnavailable { get; private set; }
+    internal static bool ScopeBusy { get; private set; }
+
+    // A kernel file handle in the user's own profile survives awaits and closes on process exit.
+    private static FileStream LockFile(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        if (!IsMissing(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Unexpected diagnostics lock link.");
+        return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    private static bool AcquireScope(bool includeLogs = false)
+    {
+        try
+        {
+            _owner ??= LockFile(CaptureSessionPath + ".lock");
+            // Test and normal profiles can share Documents. Take both leases in this order.
+            if (includeLogs) _logOwner ??= LockFile(Path.Combine(LogsFolder, ".hbm-capture.lock"));
+            ScopeBusy = ScopeUnavailable = false;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Diagnostics scope unavailable: {ex.GetType().Name}");
+            ScopeBusy = (ex.HResult & 0xffff) == 32;
+            ScopeUnavailable = true;
+            ReleaseIfIdle();
+            return false;
+        }
+    }
+
+    private static void ReleaseIfIdle()
+    {
+        if (_clearing || _pruning || _activating != null || _revocationPending || _detailedUntilUtcTicks != 0)
+            return;
+        _logOwner?.Dispose();
+        _logOwner = null;
+        _owner?.Dispose();
+        _owner = null;
+    }
+
+    private static string OwnedPath => _owner != null &&
+        _owner.Name == CaptureSessionPath + ".lock"
+        ? _owner.Name[..^5] : throw new IOException("Diagnostics profile changed.");
 
     internal enum DetailedCaptureTransition { Started, Resumed, Completed, Stopped }
-    internal static event Action<DetailedCaptureTransition, int>? DetailedCaptureTransitioned;
+    internal static event Action<DetailedCaptureTransition, int, long>? DetailedCaptureTransitioned;
 
     private readonly record struct LogEntry(string Json, bool Immediate);
 
-    internal static bool IsEnabled => Volatile.Read(ref _channel) != null;
+    private static bool WriterAvailableUnderLock => _channel != null && _worker is { IsCompleted: false };
+    internal static bool IsEnabled
+    {
+        get { lock (Gate) return WriterAvailableUnderLock; }
+    }
+    internal static bool HasEssentialConsent
+    {
+        get { lock (Gate) return _essentialLoggingEnabled; }
+    }
     internal static bool IsEssentialLoggingEnabled
     {
-        get { lock (Gate) return _essentialLoggingEnabled && _channel != null; }
+        get { lock (Gate) return _essentialLoggingEnabled && WriterReadyUnderLock; }
     }
-    internal static string LogsFolder => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "HBM Logs");
+    internal static bool Activating => _activating != null;
+    internal static bool RevocationPending
+    {
+        get { lock (Gate) return _revocationPending; }
+    }
+    private static bool WriterReadyUnderLock => WriterAvailableUnderLock &&
+        _ready is { IsCompletedSuccessfully: true, Result: true };
+
+    internal static string LogsFolder
+    {
+        get
+        {
+            string root = TrustedRoot(StorageRootOverride ??
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
+            string path = Path.Combine(root, "HBM Logs");
+            CheckDirectory(path);
+            if (_logOwner is { } lease && lease.Name != Path.Combine(path, ".hbm-capture.lock"))
+                throw new IOException("Diagnostics folder changed.");
+            return path;
+        }
+    }
 
     // An expired session ends even if Settings is closed; no new events can be detailed.
     internal static DateTimeOffset? DetailedCaptureEndsAtUtc
@@ -77,138 +199,269 @@ internal static class BetaDiagnostics
         }
     }
 
-    internal static bool IsDetailedCaptureActive => IsEnabled && DetailedCaptureEndsAtUtc.HasValue;
-
-    internal static bool StartDetailedCapture(int durationHours, bool allowTemporary = false)
+    internal static bool IsDetailedCaptureActive
     {
-        if (durationHours is < 1 or > 24) return false;
-        DateTimeOffset startedAt = DateTimeOffset.UtcNow;
-        long deadlineUtcTicks = startedAt.AddHours(durationHours).UtcTicks;
-        bool stopUnusedWriter = false;
-        bool started = false;
-        lock (Gate)
-        {
-            // Temporary consent starts the writer without enabling essential logging.
-            bool writerWasDormant = _channel == null;
-            if (writerWasDormant && allowTemporary)
-                StartWriterUnderLock();
-            if (_channel == null) return false;
+        get { lock (Gate) return WriterReadyUnderLock && _detailedUntilUtcTicks > DateTimeOffset.UtcNow.UtcTicks; }
+    }
 
-            // Persist before enabling raw HID capture. If this fails, the user
-            // receives the existing start-failure dialog, not a false promise
-            // that the session will survive a restart.
-            CaptureSessionState session = new()
+    internal static Task<bool> StartDetailedCapture(int durationHours, bool allowTemporary = false)
+    {
+        if (durationHours is < 1 or > 24) return Task.FromResult(false);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        return ActivateAsync(new CaptureSessionState
+        {
+            SchemaVersion = CaptureSessionSchemaVersion,
+            SessionId = Random.Shared.NextInt64(1, long.MaxValue),
+            ConsentVersion = ConsentVersion,
+            DurationHours = durationHours,
+            StartedUtcTicks = now.UtcTicks,
+            DeadlineUtcTicks = now.AddHours(durationHours).UtcTicks
+        }, resume: false, allowTemporary);
+    }
+
+    internal static CaptureSessionState? GetResumeCandidate()
+    {
+        lock (SessionGate)
+        {
+            if (InstallationGate.MonitorOnly || _clearing || _activating != null || _detailedUntilUtcTicks != 0 ||
+                _revocationPending || !AcquireScope()) return null;
+            try { return ReadCandidate(); }
+            finally { ReleaseIfIdle(); }
+        }
+    }
+
+    internal static Task<bool> TryResumeDetailedCapture(CaptureSessionState? candidate, bool confirmed) =>
+        confirmed && candidate != null
+            ? ActivateAsync(candidate, resume: true, allowTemporary: true)
+            : Task.FromResult(false);
+
+    private static async Task<bool> ActivateAsync(CaptureSessionState session, bool resume, bool allowTemporary)
+    {
+        Task<bool>? ready;
+        lock (SessionGate)
+        {
+            lock (Gate)
             {
-                SchemaVersion = CaptureSessionSchemaVersion,
-                ConsentVersion = ConsentVersion,
-                DurationHours = durationHours,
-                StartedUtcTicks = startedAt.UtcTicks,
-                DeadlineUtcTicks = deadlineUtcTicks
-            };
-            if (!TrySaveCaptureSession(session))
-            {
-                stopUnusedWriter = writerWasDormant && !_essentialLoggingEnabled &&
-                    Interlocked.Read(ref _detailedUntilUtcTicks) == 0;
+                if (InstallationGate.MonitorOnly || _clearing || _activating != null || _revocationPending || _detailedUntilUtcTicks != 0 ||
+                    (!_essentialLoggingEnabled && !allowTemporary) ||
+                    (_channel == null && _worker is { IsCompleted: false })) return false;
             }
-            else
+            if (!AcquireScope(includeLogs: true)) return false;
+            try
             {
-                ScheduleDetailedDeadlineUnderLock(deadlineUtcTicks);
-                Interlocked.Exchange(ref _detailedUntilUtcTicks, deadlineUtcTicks);
-                _detailedDurationHours = durationHours;
-                started = true;
+                var current = ReadCandidate();
+                if (ScopeUnavailable || _revocationPending || (resume ? current != session : !TrySaveCaptureSession(session)))
+                    return false;
+                _activating = session;
+                lock (Gate) ready = StartWriterUnderLock() ? _ready : null;
+            }
+            finally { ReleaseIfIdle(); }
+        }
+
+        bool opened = ready != null && await WaitForWriterAsync(ready).ConfigureAwait(false);
+        lock (SessionGate)
+        {
+            if (!ReferenceEquals(_activating, session)) return false;
+            _activating = null;
+            if (!opened || ReadCandidate() != session ||
+                !BeginCapture(session, resume ? DetailedCaptureTransition.Resumed : DetailedCaptureTransition.Started))
+            {
+                lock (Gate)
+                    if (!_essentialLoggingEnabled) RetireWriterUnderLock();
+                RevokeSession();
+                ReleaseIfIdle();
+                return false;
             }
         }
-        if (stopUnusedWriter) Stop();
-        if (!started) return false;
-        Write("Diagnostics.DetailedCaptureStarted", new { DurationHours = durationHours });
-        NotifyDetailedCaptureTransition(DetailedCaptureTransition.Started, durationHours);
+        DispatchTransitions();
         return true;
     }
 
-    /// <summary>
-    /// Rehydrate a still-authorized session on a new HBM process, preserving the
-    /// original UTC deadline. Expired, malformed or outdated consent state is
-    /// discarded without resuming raw diagnostics or sending a completion toast.
-    /// </summary>
-    internal static bool TryResumeDetailedCapture()
+    private static bool BeginCapture(CaptureSessionState session, DetailedCaptureTransition transition)
     {
-        int durationHours;
-        long deadlineUtcTicks;
         lock (Gate)
         {
-            if (Interlocked.Read(ref _detailedUntilUtcTicks) != 0)
+            long remaining = session.DeadlineUtcTicks - DateTimeOffset.UtcNow.UtcTicks;
+            if (remaining <= 0 || !WriterReadyUnderLock || !IsValidCaptureSession(session, DateTimeOffset.UtcNow))
                 return false;
-
-            CaptureSessionState? session = TryLoadCaptureSession();
-            if (session == null) return false;
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            if (!IsValidCaptureSession(session, now))
-            {
-                DeletePersistedCaptureSession();
-                return false;
-            }
-
-            // The session-specific, previously granted authorization is bounded
-            // by the original deadline; it never changes the saved consent toggle.
-            if (_channel == null)
-                StartWriterUnderLock();
-            if (_channel == null) return false;
-
-            durationHours = session.DurationHours;
-            deadlineUtcTicks = session.DeadlineUtcTicks;
-            ScheduleDetailedDeadlineUnderLock(deadlineUtcTicks);
-            Interlocked.Exchange(ref _detailedUntilUtcTicks, deadlineUtcTicks);
-            _detailedDurationHours = durationHours;
+            ScheduleDetailedDeadlineUnderLock(session.DeadlineUtcTicks);
+            Interlocked.Exchange(ref _detailedUntilUtcTicks, session.DeadlineUtcTicks);
+            _detailedDurationHours = session.DurationHours;
+            object details = transition == DetailedCaptureTransition.Started
+                ? new { session.DurationHours }
+                : new { session.DurationHours, RemainingMinutes = Math.Max(1,
+                    (int)Math.Ceiling(remaining / (double)TimeSpan.TicksPerMinute)) };
+            RecordTransitionUnderLock(transition, session.DurationHours, details);
+            return true;
         }
-        Write("Diagnostics.DetailedCaptureResumed", new
-        {
-            DurationHours = durationHours,
-            RemainingMinutes = Math.Max(1, (int)Math.Ceiling(
-                (deadlineUtcTicks - DateTimeOffset.UtcNow.UtcTicks) /
-                (double)TimeSpan.TicksPerMinute))
-        });
-        NotifyDetailedCaptureTransition(DetailedCaptureTransition.Resumed, durationHours);
-        return true;
     }
 
     private static bool IsValidCaptureSession(CaptureSessionState session, DateTimeOffset now)
     {
-        return session.SchemaVersion == CaptureSessionSchemaVersion &&
-            session.ConsentVersion == ConsentVersion &&
+        return session.SchemaVersion == CaptureSessionSchemaVersion && session.SessionId > 0 &&
+            SupportedTerms(session, now) && session.DeadlineUtcTicks > now.UtcTicks;
+    }
+
+    private static bool SupportedTerms(CaptureSessionState session, DateTimeOffset now)
+    {
+        return session.ConsentVersion == ConsentVersion &&
             session.DurationHours is >= 1 and <= 24 &&
             session.StartedUtcTicks > 0 &&
-            session.StartedUtcTicks <= now.UtcTicks &&
-            session.DeadlineUtcTicks > now.UtcTicks &&
+            session.StartedUtcTicks <= now.UtcTicks && session.DeadlineUtcTicks > session.StartedUtcTicks &&
             session.DeadlineUtcTicks - session.StartedUtcTicks ==
                 TimeSpan.FromHours(session.DurationHours).Ticks;
     }
 
-    private static CaptureSessionState? TryLoadCaptureSession()
+    // A saved record never grants admission. Do not convert an old reader's authorization here.
+    private static CaptureSessionState? ReadCandidate()
     {
         try
         {
-            string path = CaptureSessionPath;
-            if (!File.Exists(path)) return null;
-            return JsonSerializer.Deserialize<CaptureSessionState>(File.ReadAllText(path));
+            string path = OwnedPath;
+            if (!IsMissing(path + ".tmp") ||
+                (!IsMissing(path + ".revoked") && ProfileFile.Read(path + ".revoked", out _, 4096).Length != 0))
+                throw new IOException("Ambiguous capture storage.");
+            if (IsMissing(path))
+            {
+                if (!IsMissing(path + ".revoked")) RevokeSession();
+                return null;
+            }
+            var session = ReadSession(path);
+            if (session is not { SchemaVersion: CaptureSessionSchemaVersion, SessionId: > 0 } ||
+                !SupportedTerms(session, DateTimeOffset.UtcNow))
+                ScopeUnavailable = true;
+            else if (!IsMissing(path + ".revoked") || !IsValidCaptureSession(session, DateTimeOffset.UtcNow))
+                RevokeSession();
+            else
+                return session;
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"Could not read detailed capture session: {ex.GetType().Name}");
-            return null;
+            Debug.WriteLine($"Could not verify detailed capture session: {ex.GetType().Name}");
+            ScopeUnavailable = true;
+        }
+        return null;
+    }
+
+    // Offline operation only. No live profile, startup or installer entry point can grant this scope.
+    internal static void ReconcileIsolatedLegacy()
+    {
+        using var transition = SerializeWrites();
+        lock (SessionGate)
+        {
+            if (MonitorOnly || ApplicationRuntime.IsTestMode || StorageRootOverride is not string root ||
+                Path.GetDirectoryName(root) != Path.TrimEndingDirectorySeparator(Path.GetTempPath()) ||
+                !Guid.TryParseExact(Path.GetFileName(root), "N", out _) ||
+                _owner != null || _clearing || _revocationPending || _activating != null ||
+                _detailedUntilUtcTicks != 0 || _worker is { IsCompleted: false })
+                throw new Blocked("No isolated transition scope");
+
+            using var directory = ProfileFile.PinDirectory(root);
+            string path = Path.Combine(root, CaptureSessionFileName);
+            string marker = path + ".revoked";
+            if (Directory.EnumerateFileSystemEntries(root, CaptureSessionFileName + ".*")
+                .Any(p => p != path && p != marker && p != path + ".lock"))
+                throw new Blocked("Ambiguous capture recovery files");
+
+            // Deny reads before inventory through retirement. This cannot revoke a prior in-memory grant.
+            using var source = ProfileFile.Open(path, delete: true, exclusive: true);
+            VerifyClosed();
+            var bytes = ProfileFile.Read(source, path, out var original, 4096);
+            var legacy = DecodeSession(bytes);
+            if (legacy is not { SchemaVersion: 1, SessionId: 0 } ||
+                JsonDocumentHasIdentity(bytes) || !SupportedTerms(legacy, DateTimeOffset.UtcNow))
+                throw new Blocked("Unverified legacy capture");
+            bool revoked = !IsMissing(marker);
+            using var markerFile = revoked ? ProfileFile.Open(marker) : null;
+            if (markerFile != null && RandomAccess.GetLength(markerFile) != 0)
+                throw new Blocked("Unverified revocation marker");
+
+            using var lease = LockFile(path + ".lock");
+            if (lease.Length != 0) throw new Blocked("Unexpected lease contents");
+            bool eligible = !revoked && legacy.DeadlineUtcTicks > DateTimeOffset.UtcNow.UtcTicks;
+            void Recheck()
+            {
+                VerifyClosed();
+                if (Profile != root || IsMissing(marker) == revoked ||
+                    (eligible && legacy.DeadlineUtcTicks <= DateTimeOffset.UtcNow.UtcTicks))
+                    throw new Blocked("Legacy authorization changed");
+            }
+
+            if (!eligible)
+            {
+                Recheck();
+                string recovery = path + "." + Guid.NewGuid().ToString("N") + ".bak";
+                ProfileFile.RetireCapture(source, original, recovery);
+                return;
+            }
+
+            var current = legacy with { SchemaVersion = CaptureSessionSchemaVersion,
+                SessionId = Random.Shared.NextInt64(1, long.MaxValue) };
+            ProfileFile.Publish(path, JsonSerializer.SerializeToUtf8Bytes(current), original, Recheck, legacyCapture: source);
+            if (ReadSession(path) != current || !IsMissing(marker))
+                throw new Blocked("Unconfirmed legacy transition");
+            // This operation never starts a writer. Policy B still requires fresh, explicit consent.
+        }
+
+        static bool JsonDocumentHasIdentity(byte[] bytes)
+        {
+            using var json = JsonDocument.Parse(bytes);
+            return json.RootElement.TryGetProperty(nameof(CaptureSessionState.SessionId), out _);
         }
     }
 
-    // Called while holding Gate. Writes once per session, not per monitoring event.
+    // Live transitions still require an absent or positively identified current record.
+    internal static bool CheckTransitionRecord(string profile)
+    {
+        _ = TrustedRoot(Path.GetDirectoryName(profile)!);
+        CheckDirectory(profile);
+        string path = Path.Combine(profile, CaptureSessionFileName);
+        try
+        {
+            if (!IsMissing(path + ".tmp")) return false;
+            if (!IsMissing(path + ".revoked") && ProfileFile.Read(path + ".revoked", out _, 4096).Length != 0)
+                return false;
+            return IsMissing(path) || ReadSession(path) is { SchemaVersion: CaptureSessionSchemaVersion, SessionId: > 0 } session &&
+                SupportedTerms(session, DateTimeOffset.UtcNow);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) { return false; }
+    }
+
+    private static CaptureSessionState? ReadSession(string path)
+    {
+        try { return DecodeSession(ProfileFile.Read(path, out _, 4096)); }
+        catch (InvalidDataException) { return null; }
+    }
+
+    private static CaptureSessionState? DecodeSession(byte[] bytes)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<CaptureSessionState>(bytes, new JsonSerializerOptions
+            {
+                AllowDuplicateProperties = false,
+                UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow
+            });
+        }
+        catch (JsonException) { return null; }
+    }
+
     private static bool TrySaveCaptureSession(CaptureSessionState session)
     {
         string? temporaryFile = null;
         try
         {
-            string path = CaptureSessionPath;
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            temporaryFile = path + ".tmp";
-            File.WriteAllText(temporaryFile, JsonSerializer.Serialize(session));
-            File.Move(temporaryFile, path, overwrite: true);
+            string path = OwnedPath;
+            if (!IsMissing(path + ".revoked")) return false;
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            using (var file = File.Open(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                temporaryFile = temp;
+                JsonSerializer.Serialize(file, session);
+                file.Flush(flushToDisk: true);
+            }
+            File.Move(temp, path, overwrite: true);
+            temporaryFile = null;
             return true;
         }
         catch (Exception ex)
@@ -219,44 +472,108 @@ internal static class BetaDiagnostics
         finally
         {
             if (temporaryFile != null)
-            {
                 try { File.Delete(temporaryFile); } catch { }
-            }
         }
     }
 
-    private static void DeletePersistedCaptureSession()
+    private static bool DeletePersistedCaptureSession(string path)
     {
-        try { File.Delete(CaptureSessionPath); }
+        if (IsMissing(path)) return true;
+        if (new FileInfo(path).LinkTarget != null) return false;
+        try
+        {
+            File.Delete(path);
+            if (IsMissing(path)) return true;
+        }
         catch (Exception ex)
         {
             Debug.WriteLine($"Could not clear detailed capture session: {ex.GetType().Name}");
-            // A corrupted/inaccessible record must never authorize a new session.
-            // If deletion fails, attempt to replace it with an invalid record.
-            try { File.WriteAllText(CaptureSessionPath, "{}"); } catch { }
+        }
+        try
+        {
+            // A handle may permit writing but deny delete/rename. Empty records cannot authorize.
+            using var file = new FileStream(ProfileFile.Open(path, write: true), FileAccess.Write);
+            file.SetLength(0);
+            file.Flush(flushToDisk: true);
+            return file.Length == 0;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Could not invalidate detailed capture session: {ex.GetType().Name}");
+            return false;
         }
     }
 
-    internal static void StopDetailedCapture()
+    private static bool RevokeSession()
     {
-        bool stopped;
-        bool endTemporaryWriter;
-        lock (Gate)
+        bool revoked = false;
+        try
         {
-            stopped = Interlocked.Exchange(ref _detailedUntilUtcTicks, 0) != 0;
-            endTemporaryWriter = !_essentialLoggingEnabled;
-            _detailedDurationHours = 0;
-            _detailedDeadlineTimer?.Dispose();
-            _detailedDeadlineTimer = null;
-            if (stopped) DeletePersistedCaptureSession();
+            string path = OwnedPath;
+            string marker = path + ".revoked";
+            if (!IsMissing(path) && ReadSession(path) is not { SchemaVersion: CaptureSessionSchemaVersion, SessionId: > 0 })
+                throw new IOException("Unverified record during capture revocation.");
+            if (DeletePersistedCaptureSession(path))
+            {
+                if (!IsMissing(marker)) File.Delete(marker);
+                revoked = IsMissing(marker);
+            }
+            else
+            {
+                if (IsMissing(marker))
+                {
+                    using var file = File.Open(marker, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    file.Flush(flushToDisk: true);
+                }
+                // A marker protects updated readers only. Verify that 2.5.0 rejects the actual record.
+                using var check = File.OpenRead(marker);
+                revoked = check.Length == 0 && ReadSession(path) is { SchemaVersion: CaptureSessionSchemaVersion };
+            }
         }
-        if (stopped)
+        catch (Exception ex)
         {
-            Write("Diagnostics.DetailedCaptureStopped");
-            NotifyDetailedCaptureTransition(DetailedCaptureTransition.Stopped, 0);
-            if (endTemporaryWriter) Stop();
+            Debug.WriteLine($"Could not verify capture revocation: {ex.GetType().Name}");
         }
-        // A manual stop must not produce the scheduled-completion notification.
+        lock (Gate) _revocationPending = !revoked;
+        return revoked;
+    }
+
+    internal static bool StopDetailedCapture()
+    {
+        bool revoked;
+        lock (SessionGate)
+        {
+            bool active = _detailedUntilUtcTicks != 0;
+            if (!active && !_revocationPending && _activating == null) return false;
+            _activating = null;
+            lock (Gate)
+            {
+                if (active) EndCaptureUnderLock(DetailedCaptureTransition.Stopped);
+                else if (!_essentialLoggingEnabled) RetireWriterUnderLock();
+            }
+            revoked = RevokeSession();
+            if (active && revoked)
+                lock (Gate) Transitions.Enqueue((DetailedCaptureTransition.Stopped, 0, _generation));
+            ReleaseIfIdle();
+        }
+        DispatchTransitions();
+        return revoked;
+    }
+
+    private static void ResetCaptureUnderLock()
+    {
+        Interlocked.Exchange(ref _detailedUntilUtcTicks, 0);
+        _detailedDurationHours = 0;
+        _detailedDeadlineTimer?.Dispose();
+        _detailedDeadlineTimer = null;
+    }
+
+    private static void EndCaptureUnderLock(DetailedCaptureTransition transition)
+    {
+        int hours = transition == DetailedCaptureTransition.Completed ? _detailedDurationHours : 0;
+        ResetCaptureUnderLock();
+        RecordTransitionUnderLock(transition, hours, hours == 0 ? null : new { DurationHours = hours });
+        if (!_essentialLoggingEnabled) RetireWriterUnderLock();
     }
 
     private static void ScheduleDetailedDeadlineUnderLock(long deadlineUtcTicks)
@@ -272,62 +589,81 @@ internal static class BetaDiagnostics
 
     private static void OnDetailedDeadlineReached(object? state)
     {
-        if (state is long deadlineUtcTicks)
-            _ = CompleteDetailedDeadlineAfterMaintenanceAsync(deadlineUtcTicks);
-    }
-
-    private static async Task CompleteDetailedDeadlineAfterMaintenanceAsync(long deadlineUtcTicks)
-    {
-        bool entered = false;
         try
         {
-            // Clearing logs temporarily pauses the writer. Defer expiry until
-            // the session has been restored, preserving the completion toast.
-            await MaintenanceGate.WaitAsync().ConfigureAwait(false);
-            entered = true;
-            CompleteDetailedCaptureIfDue(deadlineUtcTicks);
+            if (state is long deadlineUtcTicks) CompleteDetailedCaptureIfDue(deadlineUtcTicks);
         }
         catch (Exception ex)
         {
             Debug.WriteLine($"Detailed diagnostics deadline notification failed: {ex.GetType().Name}");
         }
-        finally
-        {
-            if (entered) MaintenanceGate.Release();
-        }
     }
 
     private static void CompleteDetailedCaptureIfDue(long expectedDeadlineUtcTicks)
     {
-        int completedDurationHours;
-        bool endTemporaryWriter;
+        lock (SessionGate)
+        {
+            lock (Gate)
+            {
+                if (_detailedUntilUtcTicks == 0 || _detailedUntilUtcTicks != expectedDeadlineUtcTicks)
+                    return;
+                if (DateTimeOffset.UtcNow.UtcTicks < expectedDeadlineUtcTicks)
+                {
+                    ScheduleDetailedDeadlineUnderLock(expectedDeadlineUtcTicks);
+                    return;
+                }
+                EndCaptureUnderLock(DetailedCaptureTransition.Completed);
+            }
+            RevokeSession();
+            ReleaseIfIdle();
+        }
+        DispatchTransitions();
+    }
+
+    // Only fixed lifecycle metadata can bypass ordinary event filtering after revocation.
+    private static void RecordTransitionUnderLock(DetailedCaptureTransition transition, int hours, object? details)
+    {
+        if (_channel != null && WriterAvailableUnderLock)
+            EnqueueUnderLock(_channel, Serialize("Diagnostics.DetailedCapture" + transition, details, true));
+        _generation++;
+        if (transition != DetailedCaptureTransition.Stopped)
+            Transitions.Enqueue((transition, hours, _generation));
+    }
+
+    private static void DispatchTransitions()
+    {
         lock (Gate)
         {
-            if (_channel == null || Interlocked.Read(ref _detailedUntilUtcTicks) != expectedDeadlineUtcTicks)
-                return;
-            if (DateTimeOffset.UtcNow.UtcTicks < expectedDeadlineUtcTicks)
-            {
-                // A system-clock adjustment can make a one-shot timer fire early.
-                ScheduleDetailedDeadlineUnderLock(expectedDeadlineUtcTicks);
-                return;
-            }
-            Interlocked.Exchange(ref _detailedUntilUtcTicks, 0);
-            completedDurationHours = _detailedDurationHours;
-            endTemporaryWriter = !_essentialLoggingEnabled;
-            _detailedDurationHours = 0;
-            _detailedDeadlineTimer?.Dispose();
-            _detailedDeadlineTimer = null;
-            DeletePersistedCaptureSession();
+            if (_dispatching) return;
+            _dispatching = true;
         }
-        Write("Diagnostics.DetailedCaptureCompleted", new { DurationHours = completedDurationHours });
-        NotifyDetailedCaptureTransition(DetailedCaptureTransition.Completed, completedDurationHours);
-        if (endTemporaryWriter) Stop();
+        while (true)
+        {
+            (DetailedCaptureTransition Kind, int Hours, long Generation) next;
+            lock (Gate)
+            {
+                if (!Transitions.TryDequeue(out next))
+                {
+                    _dispatching = false;
+                    return;
+                }
+            }
+            NotifyDetailedCaptureTransition(next.Kind, next.Hours, next.Generation);
+        }
+    }
+
+    internal static bool IsCurrentTransition(DetailedCaptureTransition kind, long generation)
+    {
+        lock (Gate)
+            return generation == _generation && (kind is DetailedCaptureTransition.Completed or
+                DetailedCaptureTransition.Stopped || (WriterReadyUnderLock &&
+                _detailedUntilUtcTicks > DateTimeOffset.UtcNow.UtcTicks));
     }
 
     private static void NotifyDetailedCaptureTransition(DetailedCaptureTransition transition,
-        int durationHours)
+        int durationHours, long generation)
     {
-        try { DetailedCaptureTransitioned?.Invoke(transition, durationHours); }
+        try { DetailedCaptureTransitioned?.Invoke(transition, durationHours, generation); }
         catch (Exception ex)
         {
             // Notification failures must never affect diagnostics or HID monitoring.
@@ -339,34 +675,33 @@ internal static class BetaDiagnostics
     {
         lock (Gate)
         {
+            _essentialLoggingEnabled = true;
             StartWriterUnderLock();
-            // Starting essential logging is the only operation that enables its
-            // persistent in-memory mode. Temporary capture never changes settings.
-            _essentialLoggingEnabled = _channel != null;
         }
     }
 
     internal static void DisableEssentialLogging()
     {
+        lock (SessionGate)
         lock (Gate)
         {
             _essentialLoggingEnabled = false;
-            // An already-authorized temporary capture must finish normally.
-            // The writer is stopped when that session expires or is cancelled.
-            if (Interlocked.Read(ref _detailedUntilUtcTicks) == 0)
-                Stop();
+            if (_detailedUntilUtcTicks == 0) RetireWriterUnderLock();
         }
     }
 
-    // Gate must be held by the caller. Never changes the essential preference.
-    private static void StartWriterUnderLock()
+    private static bool StartWriterUnderLock()
     {
-        if (_channel != null) return;
+        if (_clearing) return false;
+        if (_worker is { IsCompleted: false })
+        {
+            if (_channel == null) _restartAfterDrain = true;
+            return _channel != null;
+        }
+        _restartAfterDrain = false;
+        RetireWriterUnderLock();
         try
         {
-            string folder = LogsFolder;
-            Directory.CreateDirectory(folder);
-            Prune(folder);
             Channel<LogEntry> channel = Channel.CreateBounded<LogEntry>(new BoundedChannelOptions(4096)
             {
                 FullMode = BoundedChannelFullMode.Wait,
@@ -374,14 +709,45 @@ internal static class BetaDiagnostics
                 SingleWriter = false
             });
             _channel = channel;
-            _worker = Task.Run(() => WriteLoopAsync(folder, channel.Reader));
+            var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ready = opened.Task;
+            _worker = Task.Run(() => WriteLoopAsync(channel, opened));
+            _ = _worker.ContinueWith(WriterCompleted, TaskScheduler.Default);
+            return true;
         }
         catch (Exception ex)
         {
             Debug.WriteLine($"Local diagnostics unavailable: {ex.GetType().Name}");
             _channel = null;
-            _worker = null;
+            return false;
         }
+    }
+
+    private static Task? RetireWriterUnderLock()
+    {
+        _channel?.Writer.TryComplete();
+        _channel = null;
+        return _worker;
+    }
+
+    private static void WriterCompleted(Task worker)
+    {
+        if (worker.Exception is { } error)
+            Debug.WriteLine($"Diagnostics writer failed: {error.GetBaseException().GetType().Name}");
+        lock (Gate)
+        {
+            if (_worker != worker) return;
+            RetireWriterUnderLock();
+            _worker = null;
+            // Only an explicit start or maintenance handoff can request a replacement.
+            if (_restartAfterDrain) RestoreWriterUnderLock();
+        }
+    }
+
+    private static void RestoreWriterUnderLock()
+    {
+        if (_essentialLoggingEnabled || _detailedUntilUtcTicks > DateTimeOffset.UtcNow.UtcTicks)
+            StartWriterUnderLock();
     }
 
     private static bool IsEssentialEvent(string eventName)
@@ -395,52 +761,86 @@ internal static class BetaDiagnostics
                 eventName is not "Monitor.BatteryQueryFailed");
     }
 
-    private static bool ShouldRecordEssential(string eventName, ref object? details)
+    internal sealed record HidOpenFailure(string Path, string Stage, int ErrorCode);
+
+    private static bool ShouldRecordEssential(string eventName, ref object? details, out bool throttle)
     {
+        throttle = false;
         if (!IsEssentialEvent(eventName)) return false;
+        if (eventName == "HID.OpenFailed")
+        {
+            // Project before repeat suppression can wrap the original details in LastOccurrence.
+            if (details is not HidOpenFailure { Stage: "WriteHandle" or "ReadHandle" } failure)
+                return false;
+            details = new { failure.Stage, failure.ErrorCode };
+        }
         // Repeated exceptions and HID-open failures must not produce a new disk entry every cycle.
         if (eventName is "Diagnostics.DetailedCaptureStarted" or "Diagnostics.DetailedCaptureResumed"
             or "Diagnostics.DetailedCaptureStopped" or "Diagnostics.DetailedCaptureCompleted")
             return true;
-        lock (EssentialGate)
-        {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            if (EssentialRepeats.TryGetValue(eventName, out var previous) &&
-                now - previous.LastWritten < EssentialRepeatWindow)
-            {
-                EssentialRepeats[eventName] = (previous.LastWritten, previous.Suppressed + 1);
-                return false;
-            }
-            if (previous.Suppressed > 0)
-                details = new { LastOccurrence = details, SuppressedRepeats = previous.Suppressed };
-            EssentialRepeats[eventName] = (now, 0);
-            return true;
-        }
+        throttle = true;
+        if (SuppressRepeat(eventName)) return false;
+        if (EssentialRepeats.TryGetValue(eventName, out var previous) && previous.Suppressed > 0)
+            details = new { LastOccurrence = details, SuppressedRepeats = previous.Suppressed };
+        return true;
+    }
+
+    private static bool SuppressRepeat(string eventName)
+    {
+        if (!EssentialRepeats.TryGetValue(eventName, out var previous) ||
+            DateTimeOffset.UtcNow - previous.LastWritten >= EssentialRepeatWindow) return false;
+        EssentialRepeats[eventName] = (previous.LastWritten, previous.Suppressed + 1);
+        return true;
     }
 
     internal static void Write(string eventName, object? details = null)
     {
-        Channel<LogEntry>? channel = Volatile.Read(ref _channel);
-        if (channel == null) return;
         try
         {
-            bool detailed = IsDetailedCaptureActive;
-            if (!detailed && !ShouldRecordEssential(eventName, ref details)) return;
+            Channel<LogEntry> channel;
+            System.Threading.Timer? session;
+            bool detailed, throttle = false;
+            lock (Gate)
+            {
+                if (_channel == null || !WriterAvailableUnderLock) return;
+                channel = _channel;
+                session = _detailedDeadlineTimer;
+                detailed = WriterReadyUnderLock && _detailedUntilUtcTicks > DateTimeOffset.UtcNow.UtcTicks;
+                if (!detailed && (!_essentialLoggingEnabled ||
+                    !ShouldRecordEssential(eventName, ref details, out throttle))) return;
+            }
 
             LogEntry entry = Serialize(eventName, details,
                 immediate: !detailed || IsEssentialEvent(eventName));
-            long dropped = Interlocked.Exchange(ref _droppedEntries, 0);
-            if (dropped > 0)
+            lock (Gate)
             {
-                LogEntry notice = Serialize("Diagnostics.EntriesDropped",
-                    new { Count = dropped, Reason = "Queue capacity exceeded" }, immediate: true);
-                if (!channel.Writer.TryWrite(notice))
-                    Interlocked.Add(ref _droppedEntries, dropped);
+                // Serialization can run user code. Commit only to the same writer and grant.
+                if (_channel != channel || !WriterAvailableUnderLock) return;
+                if (detailed
+                    ? session != _detailedDeadlineTimer || _detailedUntilUtcTicks <= DateTimeOffset.UtcNow.UtcTicks
+                    : !_essentialLoggingEnabled) return;
+                // A concurrent producer may have committed this category while we serialized.
+                if (throttle && SuppressRepeat(eventName)) return;
+                if (EnqueueUnderLock(channel, entry, detailed ? _detailedUntilUtcTicks : long.MaxValue) && throttle)
+                    EssentialRepeats[eventName] = (DateTimeOffset.UtcNow, 0);
             }
-            if (!channel.Writer.TryWrite(entry))
-                Interlocked.Increment(ref _droppedEntries);
         }
         catch { /* Diagnostic recording must never interrupt HID or UI work. */ }
+    }
+
+    private static bool EnqueueUnderLock(Channel<LogEntry> channel, LogEntry entry, long until = long.MaxValue)
+    {
+        if (_droppedEntries > 0)
+        {
+            var notice = Serialize("Diagnostics.EntriesDropped",
+                new { Count = _droppedEntries, Reason = "Queue capacity exceeded" }, immediate: true);
+            if (until <= DateTimeOffset.UtcNow.UtcTicks) return false;
+            if (channel.Writer.TryWrite(notice)) _droppedEntries = 0;
+        }
+        if (until <= DateTimeOffset.UtcNow.UtcTicks) return false;
+        if (channel.Writer.TryWrite(entry)) return true;
+        _droppedEntries++;
+        return false;
     }
 
     private static LogEntry Serialize(string name, object? details, bool immediate) =>
@@ -451,11 +851,15 @@ internal static class BetaDiagnostics
             Details = details
         }), immediate);
 
-    internal static void WriteError(string eventName, Exception? ex) => Write(eventName,
-        ex == null ? null : new { Exception = ex.GetType().Name, ex.HResult });
-
-    private static async Task WriteLoopAsync(string folder, ChannelReader<LogEntry> reader)
+    internal static void WriteError(string eventName, Exception? ex)
     {
+        if (IsEssentialEvent(eventName) ? IsEnabled : IsDetailedCaptureActive)
+            Write(eventName, ex == null ? null : new { Exception = ex.GetType().Name, ex.HResult });
+    }
+
+    private static async Task WriteLoopAsync(Channel<LogEntry> channel, TaskCompletionSource<bool> opened)
+    {
+        ChannelReader<LogEntry> reader = channel.Reader;
         string stem = $"HBM-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Environment.ProcessId}-{Guid.NewGuid():N}";
         int part = 0;
         StreamWriter? writer = null;
@@ -464,6 +868,24 @@ internal static class BetaDiagnostics
         long firstPendingTick = 0;
         try
         {
+            string folder = LogsFolder;
+            Directory.CreateDirectory(folder);
+            async Task<StreamWriter> OpenPart()
+            {
+                using var pinned = ProfileFile.PinDirectory(folder);
+                string name = Path.Combine(folder, $"{stem}-{++part:D3}.jsonl");
+                Stream stream = OpenLog(name);
+                try { return new StreamWriter(stream, new UTF8Encoding(false), 32 * 1024); }
+                catch
+                {
+                    await stream.DisposeAsync().ConfigureAwait(false);
+                    throw;
+                }
+            }
+            writer = await OpenPart().ConfigureAwait(false);
+            await writer.FlushAsync().ConfigureAwait(false);
+            opened.TrySetResult(true);
+            Prune(folder);
             while (true)
             {
                 bool ready;
@@ -473,7 +895,7 @@ internal static class BetaDiagnostics
                         FlushInterval.TotalMilliseconds - (Environment.TickCount64 - firstPendingTick)));
                     using CancellationTokenSource timeout = new(TimeSpan.FromMilliseconds(remainingMs));
                     try { ready = await reader.WaitToReadAsync(timeout.Token).ConfigureAwait(false); }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException) when (timeout.IsCancellationRequested)
                     {
                         if (writer != null) await writer.FlushAsync().ConfigureAwait(false);
                         buffered = 0;
@@ -487,39 +909,39 @@ internal static class BetaDiagnostics
                 if (!ready) break;
                 while (reader.TryRead(out LogEntry entry))
                 {
-                    try
+                    int bytes = Encoding.UTF8.GetByteCount(entry.Json) + Environment.NewLine.Length;
+                    if (writer == null || size + bytes > MaxFileBytes)
                     {
-                        int bytes = Encoding.UTF8.GetByteCount(entry.Json) + Environment.NewLine.Length;
-                        if (writer == null || size + bytes > MaxFileBytes)
-                        {
-                            if (writer != null) await writer.DisposeAsync().ConfigureAwait(false);
-                            string name = Path.Combine(folder, $"{stem}-{++part:D3}.jsonl");
-                            writer = new StreamWriter(new FileStream(name, FileMode.CreateNew,
-                                FileAccess.Write, FileShare.Read, 4096, FileOptions.Asynchronous),
-                                new UTF8Encoding(false), 32 * 1024);
-                            size = 0;
-                            buffered = 0;
-                            firstPendingTick = 0;
-                            Prune(folder);
-                        }
-                        await writer.WriteLineAsync(entry.Json).ConfigureAwait(false);
-                        size += bytes;
-                        if (buffered == 0) firstPendingTick = Environment.TickCount64;
-                        buffered += bytes;
-                        if (entry.Immediate || buffered >= FlushThresholdBytes ||
-                            Environment.TickCount64 - firstPendingTick >= FlushInterval.TotalMilliseconds)
-                        {
-                            await writer.FlushAsync().ConfigureAwait(false);
-                            buffered = 0;
-                            firstPendingTick = 0;
-                        }
+                        StreamWriter? previous = writer;
+                        writer = null;
+                        if (previous != null) await previous.DisposeAsync().ConfigureAwait(false);
+                        writer = await OpenPart().ConfigureAwait(false);
+                        size = 0;
+                        buffered = 0;
+                        firstPendingTick = 0;
+                        Prune(folder);
                     }
-                    catch (Exception ex)
+                    await writer.WriteLineAsync(entry.Json).ConfigureAwait(false);
+                    size += bytes;
+                    if (buffered == 0) firstPendingTick = Environment.TickCount64;
+                    buffered += bytes;
+                    if (entry.Immediate || buffered >= FlushThresholdBytes ||
+                        Environment.TickCount64 - firstPendingTick >= FlushInterval.TotalMilliseconds)
                     {
-                        Debug.WriteLine($"Diagnostics write failed: {ex.GetType().Name}");
+                        await writer.FlushAsync().ConfigureAwait(false);
+                        buffered = 0;
+                        firstPendingTick = 0;
                     }
                 }
             }
+        }
+        catch
+        {
+            // Disposal may itself block or fail. Close admission before touching the stream again.
+            lock (Gate)
+                if (_channel == channel) RetireWriterUnderLock();
+            opened.TrySetResult(false);
+            throw;
         }
         finally
         {
@@ -531,117 +953,180 @@ internal static class BetaDiagnostics
     {
         try
         {
-            if (!Directory.Exists(LogsFolder)) return (0, 0);
-            FileInfo[] files = new DirectoryInfo(LogsFolder).GetFiles("HBM-*.jsonl");
-            return (files.Length, files.Sum(file => file.Length));
+            string folder = LogsFolder;
+            if (IsMissing(folder)) return (0, 0);
+            int count = 0;
+            long bytes = 0;
+            foreach (var file in LogFiles(folder))
+            {
+                if (++count > 4096) return (-2, 0); // Oversized, but explicit Clear can stream it.
+                bytes = checked(bytes + file.Length);
+            }
+            return (count, bytes);
         }
-        catch { return (0, 0); }
+        catch { return (-1, 0); }
     }
 
     /// <summary>Close the current writer before deleting only HBM JSONL files, then resume active mode.</summary>
-    internal static async Task<bool> ClearLogsAsync()
+    internal static async Task<(bool Deleted, bool Restored)> ClearLogsAsync()
     {
-        await MaintenanceGate.WaitAsync().ConfigureAwait(false);
-        try
+        Task? worker;
+        string folder;
+        lock (SessionGate)
         {
-            bool resume = IsEnabled;
-            long detailedUntil = Interlocked.Read(ref _detailedUntilUtcTicks);
-            if (resume)
-            {
-                Channel<LogEntry>? channel;
-                Task? worker;
-                lock (Gate)
-                {
-                    channel = _channel;
-                    worker = _worker;
-                    _channel = null;
-                    _worker = null;
-                    Interlocked.Exchange(ref _detailedUntilUtcTicks, 0);
-                }
-                channel?.Writer.TryComplete();
-                if (worker != null)
-                {
-                    try { await worker.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
-                    catch
-                    {
-                        // Keep writer closed. Never delete files that might still be in use.
-                        return false;
-                    }
-                }
-            }
-            bool success = true;
-            lock (EssentialGate) EssentialRepeats.Clear();
-            Interlocked.Exchange(ref _droppedEntries, 0);
+            if (InstallationGate.MonitorOnly || _clearing || _activating != null || !AcquireScope(includeLogs: true)) return default;
             try
             {
-                if (Directory.Exists(LogsFolder))
-                {
-                    foreach (string path in Directory.EnumerateFiles(LogsFolder, "HBM-*.jsonl", SearchOption.TopDirectoryOnly))
-                    {
-                        try { File.Delete(path); }
-                        catch { success = false; }
-                    }
-                }
+                _ = OwnedPath;
+                folder = LogsFolder;
             }
-            catch { success = false; }
-            finally
+            catch { ReleaseIfIdle(); return default; }
+            lock (Gate)
             {
-                if (resume)
-                {
-                    lock (Gate) StartWriterUnderLock();
-                    if (IsEnabled && detailedUntil != 0)
-                    {
-                        Interlocked.Exchange(ref _detailedUntilUtcTicks, detailedUntil);
-                        if (detailedUntil <= DateTimeOffset.UtcNow.UtcTicks)
-                            CompleteDetailedCaptureIfDue(detailedUntil);
-                    }
-                }
+                _clearing = true;
+                worker = RetireWriterUnderLock();
             }
-            return success;
         }
-        finally { MaintenanceGate.Release(); }
+        bool success = false;
+        Task<bool>? ready = null;
+        try
+        {
+            if (worker != null) await worker.WaitAsync(DrainTimeout).ConfigureAwait(false);
+            lock (Gate)
+            {
+                EssentialRepeats.Clear();
+                _droppedEntries = 0;
+            }
+            success = await Task.Run(() => DeleteLogFiles(folder)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Could not clear diagnostic logs: {ex.GetType().Name}");
+        }
+        finally
+        {
+            lock (SessionGate)
+            {
+                lock (Gate)
+                {
+                    _clearing = false;
+                    RestoreWriterUnderLock();
+                    if (_essentialLoggingEnabled || _detailedUntilUtcTicks > DateTimeOffset.UtcNow.UtcTicks)
+                        ready = WriterAvailableUnderLock ? _ready : Task.FromResult(false);
+                }
+                ReleaseIfIdle();
+            }
+        }
+        return (success, ready == null || await WaitForWriterAsync(ready).ConfigureAwait(false));
+    }
+
+    internal static Task<bool> RetryWriterAsync()
+    {
+        lock (Gate)
+        {
+            if (_clearing || (!_essentialLoggingEnabled && _detailedUntilUtcTicks <= DateTimeOffset.UtcNow.UtcTicks)
+                || !StartWriterUnderLock()) return Task.FromResult(false);
+            return WaitForWriterAsync(_ready!);
+        }
+    }
+
+    private static async Task<bool> WaitForWriterAsync(Task<bool> ready)
+    {
+        try
+        {
+            if (!await ready.WaitAsync(DrainTimeout).ConfigureAwait(false)) return false;
+            lock (Gate) return _ready == ready && WriterReadyUnderLock;
+        }
+        catch (TimeoutException) { return false; }
+    }
+
+    private static IEnumerable<FileInfo> LogFiles(string folder)
+    {
+        CheckDirectory(folder, required: true);
+        // Both historical PID-only stems and current PID + GUID stems are owned by HBM.
+        return new DirectoryInfo(folder).EnumerateFiles("HBM-*.jsonl")
+            .Where(file => (file.Attributes & FileAttributes.ReparsePoint) == 0 &&
+                System.Text.RegularExpressions.Regex.IsMatch(file.Name,
+                    @"^HBM-[0-9]{8}-[0-9]{6}-[0-9]+(?:-[a-fA-F0-9]{32})?-[0-9]{3,}\.jsonl$"));
+    }
+
+    private static bool DeleteLogFiles(string folder)
+    {
+        if (folder != LogsFolder) return false;
+        if (IsMissing(folder)) return true;
+        using var pin = ProfileFile.PinDirectory(folder);
+        bool success = true;
+        foreach (FileInfo file in LogFiles(folder))
+        {
+            try { ProfileFile.Delete(file.FullName, requireOwner: true); }
+            catch { success = false; }
+        }
+        return success;
     }
 
     private static void Prune(string folder)
     {
+        lock (SessionGate)
+        {
+            if (InstallationGate.MonitorOnly || _clearing || !AcquireScope(includeLogs: true)) return;
+            _pruning = true;
+        }
         try
         {
+            if (folder != LogsFolder) return;
+            using var pin = ProfileFile.PinDirectory(folder);
             DateTime cutoff = DateTime.UtcNow.AddDays(-RetentionDays);
-            FileInfo[] files = new DirectoryInfo(folder).GetFiles("HBM-*.jsonl")
-                .OrderBy(f => f.LastWriteTimeUtc).ToArray();
-            foreach (FileInfo file in files.Where(f => f.LastWriteTimeUtc < cutoff))
+            // Stream expiry, keeping only the oldest candidates for size-based eviction.
+            PriorityQueue<FileInfo, long> oldest = new();
+            long total = 0;
+            foreach (var file in LogFiles(folder))
             {
-                try { file.Delete(); } catch { }
+                if (file.LastWriteTimeUtc < cutoff)
+                {
+                    try { ProfileFile.Delete(file.FullName, requireOwner: true); continue; } catch { }
+                }
+                if (file.Length == 0) continue;
+                total = checked(total + file.Length);
+                oldest.Enqueue(file, -file.LastWriteTimeUtc.Ticks);
+                if (oldest.Count > 4096) oldest.Dequeue();
             }
-            files = new DirectoryInfo(folder).GetFiles("HBM-*.jsonl")
-                .OrderBy(f => f.LastWriteTimeUtc).ToArray();
-            long total = files.Sum(f => f.Length);
-            foreach (FileInfo file in files)
+            if (total <= MaxDirectoryBytes) return;
+            foreach (var (file, _) in oldest.UnorderedItems.OrderBy(x => x.Element.LastWriteTimeUtc))
             {
                 if (total <= MaxDirectoryBytes) break;
-                try { long length = file.Length; file.Delete(); total -= length; } catch { }
+                try { ProfileFile.Delete(file.FullName, requireOwner: true); total -= file.Length; } catch { }
             }
         }
         catch { /* Retention must never break monitoring. */ }
+        finally
+        {
+            lock (SessionGate)
+            {
+                _pruning = false;
+                ReleaseIfIdle();
+            }
+        }
     }
 
     internal static void Stop()
     {
-        Channel<LogEntry>? channel;
         Task? worker;
-        lock (Gate)
+        lock (SessionGate)
         {
-            channel = _channel;
-            worker = _worker;
-            _channel = null;
-            _worker = null;
-            _essentialLoggingEnabled = false;
-            Interlocked.Exchange(ref _detailedUntilUtcTicks, 0);
-            _detailedDurationHours = 0;
-            _detailedDeadlineTimer?.Dispose();
-            _detailedDeadlineTimer = null;
+            lock (Gate)
+            {
+                _essentialLoggingEnabled = false;
+                _generation++;
+                ResetCaptureUnderLock();
+                worker = RetireWriterUnderLock();
+            }
+            if (_activating != null)
+            {
+                _activating = null;
+                RevokeSession();
+            }
+            ReleaseIfIdle();
         }
-        channel?.Writer.TryComplete();
         try { worker?.Wait(TimeSpan.FromSeconds(2)); } catch { }
     }
 }

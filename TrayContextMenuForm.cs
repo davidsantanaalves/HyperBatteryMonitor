@@ -22,14 +22,8 @@ internal sealed class TrayContextMenuForm : Form
     private const int StatusDotLogicalSize = 18;
     private const int StatusTextVerticalOffsetLogical = 1;
     private const int BatteryRowLogicalTop = 127;
-    private const int BatteryIconLogicalTop = 121;
-    private const int BatteryIconLogicalSize = 30;
     private const int MicrophoneRowLogicalTop = 160;
-    private const int MicrophoneIconLogicalTop = 157;
-    private const int MicrophoneIconLogicalSize = 25;
     private const int MenuContentRightInsetLogical = 0;
-    private const string MicrophoneOpenIconAssetName = "mic";
-    private const string MicrophoneMutedIconAssetName = "mute";
     private const int CursorGapLogical = 8;
     private const int WorkAreaMarginLogical = 4;
     private const float CornerRadiusLogical = 10f;
@@ -46,9 +40,7 @@ internal sealed class TrayContextMenuForm : Form
     private readonly Label _batteryTitle;
     private readonly Label _batteryText;
     private readonly TrayStatusDotControl _statusDot;
-    private readonly TrayBatteryIconControl _batteryIcon;
     private readonly Label _microphoneTitle;
-    private readonly PictureBox _microphoneIcon;
     private readonly Label _microphoneText;
     private readonly Label _autoPowerOffTitle;
     private readonly Label _autoPowerOffText;
@@ -62,15 +54,10 @@ internal sealed class TrayContextMenuForm : Form
     private readonly TrayMenuButton _settingsButton;
     private readonly TrayMenuButton _exitButton;
     private readonly Panel _buttonBar;
-    private IHyperXDevice? _device;
-    private bool _charging;
-    private TimeSpan? _batteryRemainingTime;
+    private AppLanguage? _language;
     private bool _dark;
     private Bitmap? _deviceBitmap;
     private string? _deviceImageFileName;
-    private Bitmap? _microphoneBitmap;
-    private bool? _microphoneIconDark;
-    private bool? _microphoneIconUsesMuteAsset;
     private ToolTip? _toolTip;
     private bool _closeOnDeactivateEnabled;
     private int _contentLogicalHeight = MenuLogicalHeight;
@@ -85,13 +72,9 @@ internal sealed class TrayContextMenuForm : Form
         Action<object?, EventArgs> exitAction)
     {
         _settings = settings;
-        _device = device;
-        _charging = charging;
-        _batteryRemainingTime = batteryRemainingTime;
         _settingsAction = settingsAction;
         _exitAction = exitAction;
         _iconCache = new PngIconCache();
-        _dark = theme == AppTheme.Dark;
 
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -138,11 +121,6 @@ internal sealed class TrayContextMenuForm : Form
                 MenuLogicalWidth - RowValueLogicalLeft - MenuContentRightInsetLogical,
                 StatusDotLogicalSize));
         _batteryTitle = CreateLabel(8.5f, FontStyle.Regular, ContentAlignment.MiddleLeft, new Rectangle(RowTitleLogicalLeft, BatteryRowLogicalTop, BatteryTitleLogicalWidth, 20));
-        _batteryIcon = new TrayBatteryIconControl
-        {
-            Size = new Size(BatteryIconLogicalSize, BatteryIconLogicalSize),
-            Location = new Point(IconColumnLogicalLeft, BatteryIconLogicalTop)
-        };
         _batteryText = CreateLabel(8.5f, FontStyle.Regular, ContentAlignment.MiddleLeft, new Rectangle(RowValueLogicalLeft, BatteryRowLogicalTop, MenuLogicalWidth - RowValueLogicalLeft - MenuContentRightInsetLogical, 20));
         _microphoneTitle = CreateLabel(
             8.5f,
@@ -153,15 +131,6 @@ internal sealed class TrayContextMenuForm : Form
                 MicrophoneRowLogicalTop,
                 RowTitleLogicalWidth,
                 _batteryTitle.Height));
-        _microphoneIcon = new PictureBox
-        {
-            SizeMode = PictureBoxSizeMode.Zoom,
-            Size = new Size(MicrophoneIconLogicalSize, MicrophoneIconLogicalSize),
-            Location = new Point(
-                IconColumnLogicalLeft + (IconColumnLogicalWidth - MicrophoneIconLogicalSize + 1) / 2,
-                MicrophoneIconLogicalTop),
-            BackColor = Color.Transparent
-        };
         _microphoneText = CreateLabel(
             8.5f,
             FontStyle.Regular,
@@ -181,8 +150,6 @@ internal sealed class TrayContextMenuForm : Form
         _statusTitle.Visible = false;
         _statusDot.Bounds = new Rectangle(59, 42, 18, 18);
         _statusText.Bounds = new Rectangle(80, 42, MenuLogicalWidth - 87, 20);
-        _batteryIcon.Visible = false;
-        _microphoneIcon.Visible = false;
         _batteryText.AutoEllipsis = false;
         _microphoneText.AutoEllipsis = false;
         _batteryText.Font = new Font("Segoe UI Semibold", 7.7f);
@@ -212,8 +179,8 @@ internal sealed class TrayContextMenuForm : Form
         Controls.AddRange(new Control[]
         {
             _deviceImage, _deviceName, _statusTitle, _statusDot, _statusText,
-            _statusDivider, _batteryTitle, _batteryIcon, _batteryText,
-            _microphoneTitle, _microphoneIcon, _microphoneText,
+            _statusDivider, _batteryTitle, _batteryText,
+            _microphoneTitle, _microphoneText,
             _autoPowerOffTitle, _autoPowerOffText, _monitoringTitle, _monitoringText,
             _batterySummaryGlyph, _microphoneSummaryGlyph, _powerOffSummaryGlyph, _monitoringSummaryGlyph
         });
@@ -250,17 +217,15 @@ internal sealed class TrayContextMenuForm : Form
         LayoutFooterButtons();
 
         _toolTip = new ToolTip { AutomaticDelay = 350, InitialDelay = 350, ReshowDelay = 100, AutoPopDelay = 5000 };
-        _settingsButton.MouseEnter += (_, _) => _toolTip?.SetToolTip(_settingsButton, Localization.Get("ContextMenuSettings", _settings.Language));
-        _exitButton.MouseEnter += (_, _) => _toolTip?.SetToolTip(_exitButton, Localization.Get("ContextMenuExit", _settings.Language));
 
         // Build the complete menu in 96-DPI logical coordinates first, then let
         // WinForms scale the full control tree for the monitor that owns the handle.
         AutoScaleDimensions = new SizeF(PngIconCache.LogicalDpi, PngIconCache.LogicalDpi);
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        UpdateDevice(device, charging, batteryRemainingTime);
         ApplyLocalization();
-        ApplyTheme(_dark);
+        UpdateDevice(device, charging, batteryRemainingTime);
+        ApplyTheme(theme == AppTheme.Dark);
     }
 
     private Label CreateLabel(float size, FontStyle style, ContentAlignment align, Rectangle bounds) => new()
@@ -289,9 +254,6 @@ internal sealed class TrayContextMenuForm : Form
             return;
         }
 
-        _device = device;
-        _charging = charging;
-        _batteryRemainingTime = batteryRemainingTime;
         bool selected = !string.IsNullOrWhiteSpace(_settings.SelectedDevice);
         bool connected = selected && device?.IsConnected == true && device.Battery >= 0 && device.Battery <= 100;
         string normalized = NormalizeDeviceName(_settings.SelectedDevice);
@@ -303,9 +265,6 @@ internal sealed class TrayContextMenuForm : Form
             : Localization.Get("UnknownHeadphones", _settings.Language);
         _statusText.Text = connected ? Localization.Get("Connected", _settings.Language) : selected ? Localization.Get("Disconnected", _settings.Language) : Localization.Get("SidebarUnknown", _settings.Language);
         _statusDot.Connected = connected;
-        _batteryIcon.Connected = connected;
-        _batteryIcon.Battery = connected && device != null ? Math.Clamp(device.Battery, 0, 100) : 0;
-        _batteryIcon.Charging = connected && charging;
         if (connected)
         {
             int batteryPercent = Math.Clamp(device!.Battery, 0, 100);
@@ -324,7 +283,7 @@ internal sealed class TrayContextMenuForm : Form
             _batteryText.Text = Localization.Get("SidebarWaiting", _settings.Language);
         }
         bool microphoneMonitoringSupported =
-            selected && HyperXDeviceManager.SupportsMicrophoneMuteMonitoring(normalized, _device);
+            selected && HyperXDeviceManager.SupportsMicrophoneMuteMonitoring(normalized, device);
         bool microphoneStatusAvailable =
             connected &&
             microphoneMonitoringSupported &&
@@ -347,7 +306,7 @@ internal sealed class TrayContextMenuForm : Form
             _ => Localization.Get("SidebarWaiting", _settings.Language)
         };
         _monitoringText.Text = selected
-            ? Localization.Get(_settings.GetMonitoringMode(_settings.SelectedDevice) == DeviceMonitoringMode.ListenOnly
+            ? Localization.Get(HyperXDeviceManager.DisplayMode(_settings.GetMonitoringMode(_settings.SelectedDevice), device) == DeviceMonitoringMode.ListenOnly
                 ? "MonitoringModeListenOnly" : "MonitoringModePolling", _settings.Language)
             : Localization.Get("SidebarWaiting", _settings.Language);
         ReflowStatusRows(microphoneMonitoringSupported, powerOffSupported, selected);
@@ -448,6 +407,8 @@ internal sealed class TrayContextMenuForm : Form
 
     public void ApplyLocalization()
     {
+        if (_language == _settings.Language) return;
+        _language = _settings.Language;
         _statusTitle.Text = Localization.Get("SidebarStatus", _settings.Language);
         _batteryTitle.Text = Localization.Get("SidebarBattery", _settings.Language);
         _microphoneTitle.Text = Localization.Get("SidebarMicrophone", _settings.Language);
@@ -459,16 +420,14 @@ internal sealed class TrayContextMenuForm : Form
         _exitButton.AccessibleName = _exitButton.Text;
         _toolTip?.SetToolTip(_settingsButton, _settingsButton.Text);
         _toolTip?.SetToolTip(_exitButton, _exitButton.Text);
-        UpdateDevice(
-            _device,
-            _charging,
-            _batteryRemainingTime);
     }
 
     public void ApplyTheme(bool dark)
     {
+        Color background = dark ? Color.FromArgb(45, 48, 51) : Color.White;
+        if (_dark == dark && BackColor == background) return;
         _dark = dark;
-        BackColor = dark ? Color.FromArgb(45, 48, 51) : Color.White;
+        BackColor = background;
         Color foreground = dark ? Color.WhiteSmoke : Color.FromArgb(24, 32, 45);
         Color secondary = dark ? Color.FromArgb(196, 201, 207) : Color.FromArgb(82, 95, 115);
         _deviceName.ForeColor = foreground;
@@ -488,20 +447,7 @@ internal sealed class TrayContextMenuForm : Form
         _microphoneSummaryGlyph.DarkMode = dark;
         _powerOffSummaryGlyph.DarkMode = dark;
         _monitoringSummaryGlyph.DarkMode = dark;
-        bool selected = !string.IsNullOrWhiteSpace(_settings.SelectedDevice);
-        string normalized = NormalizeDeviceName(_settings.SelectedDevice);
-        bool microphoneMonitoringSupported =
-            selected && HyperXDeviceManager.SupportsMicrophoneMuteMonitoring(normalized, _device);
-        bool microphoneMuted =
-            _device?.IsConnected == true &&
-            _device.Battery >= 0 &&
-            _device.Battery <= 100 &&
-            microphoneMonitoringSupported &&
-            _device.IsMicrophoneMuteStateKnown &&
-            _device.IsMicrophoneMuted;
-        // Hidden microphone icon is intentionally not loaded in the compact summary.
         _statusDot.Invalidate();
-        _batteryIcon.DarkMode = dark;
         _settingsButton.DarkMode = dark;
         _settingsButton.OutsideBackColor = BackColor;
         _exitButton.DarkMode = dark;
@@ -615,51 +561,8 @@ internal sealed class TrayContextMenuForm : Form
             _deviceImage.Image = null;
             _deviceBitmap?.Dispose();
             _deviceBitmap = null;
-            _microphoneIcon.Image = null;
-            _microphoneBitmap?.Dispose();
-            _microphoneBitmap = null;
-            _microphoneIconDark = null;
-            _microphoneIconUsesMuteAsset = null;
         }
         base.Dispose(disposing);
-    }
-
-    private void SetMicrophoneIcon(bool dark, bool useMuteIcon)
-    {
-        if (_microphoneIconDark == dark &&
-            _microphoneIconUsesMuteAsset == useMuteIcon)
-        {
-            return;
-        }
-
-        _microphoneIcon.Image = null;
-        _microphoneBitmap?.Dispose();
-        _microphoneBitmap = null;
-
-        string themePrefix = dark ? "dark" : "light";
-        string iconName = useMuteIcon ? MicrophoneMutedIconAssetName : MicrophoneOpenIconAssetName;
-        string path = AssetPaths.GetThemeIconPath(
-            dark,
-            $"{themePrefix}_{iconName}-{MicrophoneIconLogicalSize}x{MicrophoneIconLogicalSize}.png");
-
-        if (File.Exists(path))
-        {
-            try
-            {
-                using Bitmap source = new(path);
-                _microphoneBitmap = new Bitmap(source);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"Could not load microphone icon '{path}': {ex.Message}");
-                _microphoneBitmap = null;
-            }
-        }
-
-        _microphoneIcon.Image = _microphoneBitmap;
-        _microphoneIconDark = dark;
-        _microphoneIconUsesMuteAsset = useMuteIcon;
     }
 
     private void SetDeviceImage(string fileName)
@@ -911,52 +814,6 @@ internal sealed class TrayStatusDotControl : Control
         finally
         {
             e.Graphics.Restore(state);
-        }
-    }
-}
-
-internal sealed class TrayBatteryIconControl : Control
-{
-    private int _battery;
-    private bool _connected;
-    private bool _charging;
-    private bool _dark;
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public int Battery { get => _battery; set { _battery = Math.Clamp(value, 0, 100); Invalidate(); } }
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool Connected { get => _connected; set { _connected = value; Invalidate(); } }
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool Charging { get => _charging; set { _charging = value; Invalidate(); } }
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool DarkMode { get => _dark; set { _dark = value; Invalidate(); } }
-    public TrayBatteryIconControl() => SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        float scale = Math.Min(Width / 46f, Height / 46f);
-        float x = (Width - 46f * scale) / 2f;
-        float y = (Height - 46f * scale) / 2f;
-        RectangleF body = new(x + 9f * scale, y + 17f * scale, 26f * scale, 14f * scale);
-        Color frame = _dark ? Color.WhiteSmoke : Color.FromArgb(55, 65, 75);
-        using Pen pen = new(frame, Math.Max(1f, 2f * scale));
-        e.Graphics.DrawRectangle(pen, body.X, body.Y, body.Width, body.Height);
-        // Explicitly redraw the left edge so it remains visually continuous at
-        // the small tray-menu scale, including on different DPI/scaling modes.
-        e.Graphics.DrawLine(pen, body.X, body.Y, body.X, body.Bottom);
-        using Brush terminal = new SolidBrush(frame);
-        e.Graphics.FillRectangle(terminal, x + 36f * scale, y + 21f * scale, 3f * scale, 6f * scale);
-        if (_connected)
-        {
-            Color level = _battery >= 50 ? Color.LimeGreen : _battery >= 30 ? Color.Gold : _battery >= 15 ? Color.Orange : Color.Red;
-            float fillWidth = Math.Max(0, 22f * _battery / 100f) * scale;
-            using Brush b = new SolidBrush(level);
-            e.Graphics.FillRectangle(b, x + 11f * scale, y + 19f * scale, fillWidth, 10f * scale);
-        }
-        if (_charging && _connected)
-        {
-            using Pen bolt = new(Color.LimeGreen, Math.Max(1f, 1.2f * scale)) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
-            PointF[] pts = { new(x + 25f * scale, y + 18f * scale), new(x + 20f * scale, y + 24f * scale), new(x + 23f * scale, y + 24f * scale), new(x + 20f * scale, y + 30f * scale), new(x + 27f * scale, y + 22f * scale), new(x + 24f * scale, y + 22f * scale) };
-            e.Graphics.DrawLines(bolt, pts);
         }
     }
 }

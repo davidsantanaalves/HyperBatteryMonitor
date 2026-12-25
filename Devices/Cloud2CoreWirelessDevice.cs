@@ -1,21 +1,7 @@
 namespace HyperXBatteryTray.Devices;
 
-public sealed class Cloud2CoreWirelessDevice : HyperXBatteryDeviceBase
+public sealed class Cloud2CoreWirelessDevice : Cloud66Device
 {
-    private const byte ProtocolReportId = 0x66;
-    private const byte BatteryResponseSelector = 0x89;
-    private const byte ChargeResponseSelector = 0x8A;
-    private const byte MicrophoneMuteResponseSelector = 0x86;
-    private const byte BatteryNotificationSelector = 0x0D;
-    private const byte ChargeNotificationSelector = 0x0C;
-    private const byte MicrophoneMuteNotificationSelector = 0x0A;
-
-    private static readonly byte[] ChargeCommandBytes =
-        { ProtocolReportId, ChargeResponseSelector };
-
-    private static readonly byte[] MicrophoneMuteCommandBytes =
-        { ProtocolReportId, MicrophoneMuteResponseSelector };
-
     internal static readonly HyperXDeviceDefinition DeviceDefinition = new()
     {
         Name = "HyperX Cloud 2 Core",
@@ -32,6 +18,26 @@ public sealed class Cloud2CoreWirelessDevice : HyperXBatteryDeviceBase
     public Cloud2CoreWirelessDevice() : base(DeviceDefinition)
     {
     }
+}
+
+// Shared 0x66 report format. Power notifications vary by receiver.
+public abstract class Cloud66Device : HyperXBatteryDeviceBase
+{
+    private protected Cloud66Device(HyperXDeviceDefinition definition) : base(definition) { }
+
+    protected const byte ProtocolReportId = 0x66;
+    protected const byte BatteryResponseSelector = 0x89;
+    private const byte ChargeResponseSelector = 0x8A;
+    private const byte MicrophoneMuteResponseSelector = 0x86;
+    private const byte BatteryNotificationSelector = 0x0D;
+    private const byte ChargeNotificationSelector = 0x0C;
+    private const byte MicrophoneMuteNotificationSelector = 0x0A;
+
+    private static readonly byte[] ChargeCommandBytes =
+        { ProtocolReportId, ChargeResponseSelector };
+
+    private static readonly byte[] MicrophoneMuteCommandBytes =
+        { ProtocolReportId, MicrophoneMuteResponseSelector };
 
     protected override bool UsesContinuousReader => true;
 
@@ -49,9 +55,6 @@ public sealed class Cloud2CoreWirelessDevice : HyperXBatteryDeviceBase
         return IsAutoPowerOffValue(minutes);
     }
 
-
-    // The existing parser handles unsolicited battery reports independently
-    // of replies to explicit queries. Experimental 60-second recovery in Beta.
     public override bool SupportsUnsolicitedBatteryNotifications => true;
 
     protected override byte[]? CreateChargeStatusCommand() =>
@@ -78,7 +81,11 @@ public sealed class Cloud2CoreWirelessDevice : HyperXBatteryDeviceBase
         }
 
         if (report[2] == 0 && report[3] == 0)
+        {
+            if (ListenOnlyMonitoring && ProductId is 0x05B7 or 0x0FCC && report[1] == BatteryNotificationSelector)
+                ReportPassiveDisconnect();
             return false;
+        }
 
         battery = report[4];
 

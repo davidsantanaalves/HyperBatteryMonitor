@@ -12,9 +12,9 @@ public static class Localization
 {
     private const string ResourcePrefix = "HyperXBatteryTray.Languages.";
 
-    private static readonly Regex FormatPlaceholderRegex = new(
+    private static readonly Lazy<Regex> FormatPlaceholderRegex = new(() => new Regex(
         @"(?:\{\{|\}\})|\{([0-9]+) *(?:,[^}:]+)?(?::[^}]*)?\}",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.Compiled | RegexOptions.CultureInvariant));
 
     private static readonly LanguageDefinition[] LanguageDefinitions =
     {
@@ -51,22 +51,21 @@ public static class Localization
         DefinitionsByLanguage = LanguageDefinitions.ToDictionary(
             definition => definition.Language);
 
-    private static readonly IReadOnlyDictionary<
-        AppLanguage,
-        IReadOnlyDictionary<string, string>> TranslationCatalogs =
-            LoadTranslationCatalogs();
+    private static readonly IReadOnlyDictionary<AppLanguage, Lazy<Dictionary<string, string>>> TranslationCatalogs =
+        LanguageDefinitions.ToDictionary(definition => definition.Language,
+            definition => new Lazy<Dictionary<string, string>>(() => LoadValidatedCatalog(definition)));
+
+    private static Dictionary<string, string> English => TranslationCatalogs[AppLanguage.English].Value;
 
     public static IReadOnlyList<AppLanguage> SupportedLanguages => SupportedLanguageValues;
 
     public static string Get(string key, AppLanguage language)
     {
-        if (TranslationCatalogs.TryGetValue(language, out IReadOnlyDictionary<string, string>? catalog) &&
-            catalog.TryGetValue(key, out string? localized))
-        {
+        if (language != AppLanguage.English && TranslationCatalogs.TryGetValue(language, out var catalog) &&
+            catalog.Value.TryGetValue(key, out string? localized))
             return localized;
-        }
 
-        return GetEnglishOrKey(key);
+        return English.TryGetValue(key, out var value) ? value : key;
     }
 
     public static string LanguageDisplay(AppLanguage language)
@@ -138,17 +137,16 @@ public static class Localization
             : canonicalName;
     }
 
-    private static IReadOnlyDictionary<
-        AppLanguage,
-        IReadOnlyDictionary<string, string>> LoadTranslationCatalogs()
+    private static Dictionary<string, string> LoadValidatedCatalog(LanguageDefinition definition)
     {
-        Dictionary<AppLanguage, IReadOnlyDictionary<string, string>> catalogs = new();
+        var catalog = LoadCatalog(definition);
+        if (definition.Language != AppLanguage.English)
+        {
+            ValidateCatalog(definition, catalog, English);
+            return catalog;
+        }
 
-        LanguageDefinition englishDefinition =
-            DefinitionsByLanguage[AppLanguage.English];
-
-        Dictionary<string, string> english = LoadCatalog(englishDefinition);
-        foreach ((string key, string value) in english)
+        foreach ((string key, string value) in catalog)
         {
             try
             {
@@ -157,23 +155,11 @@ public static class Localization
             catch (FormatException ex)
             {
                 throw new InvalidOperationException(
-                    $"Invalid canonical English format string: {englishDefinition.ResourceFileName} / {key}",
+                    $"Invalid canonical English format string: {definition.ResourceFileName} / {key}",
                     ex);
             }
         }
-        catalogs[AppLanguage.English] = english;
-
-        foreach (LanguageDefinition definition in LanguageDefinitions)
-        {
-            if (definition.Language == AppLanguage.English)
-                continue;
-
-            Dictionary<string, string> localized = LoadCatalog(definition);
-            ValidateCatalog(definition, localized, english);
-            catalogs[definition.Language] = localized;
-        }
-
-        return catalogs;
+        return catalog;
     }
 
     private static Dictionary<string, string> LoadCatalog(LanguageDefinition definition)
@@ -292,7 +278,7 @@ public static class Localization
 
     private static int[] ExtractFormatPlaceholders(string text)
     {
-        return FormatPlaceholderRegex
+        return FormatPlaceholderRegex.Value
             .Matches(text)
             .Cast<Match>()
             .Where(match => match.Groups[1].Success)
@@ -301,15 +287,5 @@ public static class Localization
                 CultureInfo.InvariantCulture))
             .OrderBy(index => index)
             .ToArray();
-    }
-
-    private static string GetEnglishOrKey(string key)
-    {
-        return TranslationCatalogs.TryGetValue(
-                   AppLanguage.English,
-                   out IReadOnlyDictionary<string, string>? english) &&
-               english.TryGetValue(key, out string? value)
-            ? value
-            : key;
     }
 }

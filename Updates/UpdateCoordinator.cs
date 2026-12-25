@@ -17,9 +17,11 @@ internal enum UpdateStatus
 
 internal sealed record UpdateSnapshot(
     UpdateStatus Status, string? Version = null, int Percent = 0,
-    bool IsStableRollback = false);
+    bool IsStableRollback = false, UpdateChannel Channel = default,
+    AvailableRelease? Offer = null, DownloadedUpdate? Cached = null);
 
-internal sealed record VerifiedInstaller(string Path, DownloadedUpdate Metadata);
+internal sealed record VerifiedInstaller(string Path, DownloadedUpdate Metadata, string ReceiptPath,
+    string ReceiptHash, long Checked, long Expires);
 
 /// <summary>
 /// Coordinates discovery, downloads, persistence and noninteractive notifications.
@@ -47,7 +49,8 @@ internal sealed class UpdateCoordinator : IDisposable
     private string? _lastAvailableNotificationTag;
     private bool _started;
     private bool _disposed;
-    private UpdateSnapshot _snapshot;
+    private volatile UpdateSnapshot _snapshot;
+    private int _reminderRetries;
 
     internal event Action<UpdateSnapshot>? Changed;
 
@@ -61,6 +64,7 @@ internal sealed class UpdateCoordinator : IDisposable
             : null;
 
     internal bool IsStoreManaged => _storeManaged;
+    internal bool CanCheck => _started && !_disposed && !_storeManaged && !InstallationGate.MonitorOnly;
     internal bool IsReminderScheduled => !_storeManaged && _store.Load()?.InstallationDeferred == true;
 
     internal UpdateCoordinator(AppSettings settings)
@@ -83,17 +87,30 @@ internal sealed class UpdateCoordinator : IDisposable
         }
     }
 
-    internal void Start()
+    internal async Task StartAsync()
     {
-        if (_started || _disposed || _storeManaged)
+        if (_started || _disposed || _storeManaged || InstallationGate.MonitorOnly)
             return;
+        try
+        {
+            await Task.Run(() =>
+            {
+                using var gate = InstallationGate.Enter(ApplicationRuntime.UserDataDirectory, startup: true);
+                if (_lifetimeToken.IsCancellationRequested) return;
+                _store.CleanupAbandonedDownloads();
+                if (!_lifetimeToken.IsCancellationRequested)
+                    _store.CleanupOrphanedInstallersAfterCleanInstall();
+            }, _lifetimeToken);
+        }
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { return; }
+        catch (InstallationGate.Blocked) { return; }
+
+        if (_disposed) return;
+        _activeChannel = _settings.UpdateChannel;
+        _activeDownloadMode = _settings.UpdateDownloadMode;
         _started = true;
-        // Remove incomplete transfer files left by a previous hard termination.
-        _store.CleanupAbandonedDownloads();
-        // Beta 6: remove abandoned installer files left by the previous updater after clean installation.
-        _store.CleanupOrphanedInstallersAfterCleanInstall();
         _checkTimer?.Change(CheckInterval, CheckInterval);
-        _ = CheckAsync(false, startup: true);
+        await CheckAsync(false, startup: true);
     }
 
     internal void PreferencesChanged()
@@ -104,31 +121,35 @@ internal sealed class UpdateCoordinator : IDisposable
             return;
 
         bool channelChanged = _activeChannel != _settings.UpdateChannel;
+        if (channelChanged) Publish(new UpdateSnapshot(UpdateStatus.Checking));
         _activeChannel = _settings.UpdateChannel;
         _activeDownloadMode = _settings.UpdateDownloadMode;
         // Recheck on channel changes. Changing only the download preference to
         // automatic can use an already-validated release discovered this session.
+        var selection = Snapshot;
         if (!channelChanged && _settings.UpdateDownloadMode == UpdateDownloadMode.DownloadAutomatically &&
-            _snapshot.Status == UpdateStatus.Available &&
-            !_snapshot.IsStableRollback && _available is not null)
-            _ = DownloadAvailableAsync();
+            selection.Status == UpdateStatus.Available && !selection.IsStableRollback)
+            _ = DownloadAvailableAsync(selection);
         else
             _ = CheckAsync(false);
     }
 
     internal async Task CheckAsync(bool manual, bool startup = false)
     {
-        if (_disposed || _storeManaged)
+        if (!CanCheck)
             return;
         try { await _operationGate.WaitAsync(_lifetimeToken).ConfigureAwait(false); }
         catch (OperationCanceledException) { return; }
         try
         {
-            if (_disposed) return;
+            // The cache probe opens files synchronously before its first await.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            if (_lifetimeToken.IsCancellationRequested) return;
             Publish(new UpdateSnapshot(UpdateStatus.Checking));
             UpdateChannel channel = _settings.UpdateChannel;
             DownloadedUpdate? cached = await _store.GetEligibleAsync(_installedVersion, channel,
                 _lifetimeToken).ConfigureAwait(false);
+            if (_disposed || channel != _settings.UpdateChannel) return;
             if (cached is not null)
             {
                 if (startup && _store.HasInstallationFailure())
@@ -160,18 +181,17 @@ internal sealed class UpdateCoordinator : IDisposable
                 return;
             }
 
-            if (_disposed) return;
+            if (_disposed || channel != _settings.UpdateChannel) return;
             _available = release;
+            if (cached != null && (release == null || !cached.Matches(release)))
+                ReleaseTrust.BlockOffline(_store.GetInstallerPath(cached));
             if (release is null)
             {
-                Publish(cached is not null
-                    ? CachedSnapshot(cached)
-                    : new UpdateSnapshot(UpdateStatus.UpToDate));
+                Publish(new UpdateSnapshot(UpdateStatus.UpToDate));
                 return;
             }
 
-            if (cached is not null && ReleaseVersion.TryParse(cached.Tag, out ReleaseVersion cachedVersion) &&
-                release.Version.CompareTo(cachedVersion) <= 0)
+            if (cached is not null && cached.Matches(release))
             {
                 Publish(CachedSnapshot(cached));
                 return;
@@ -183,11 +203,11 @@ internal sealed class UpdateCoordinator : IDisposable
             if (!isStableRollback &&
                 _settings.UpdateDownloadMode == UpdateDownloadMode.DownloadAutomatically)
             {
-                await DownloadCoreAsync(release).ConfigureAwait(false);
+                await DownloadCoreAsync(release, channel).ConfigureAwait(false);
                 return;
             }
 
-            Publish(new UpdateSnapshot(UpdateStatus.Available, release.Tag, 0, isStableRollback));
+            Publish(new UpdateSnapshot(UpdateStatus.Available, release.Tag, 0, isStableRollback, channel, release));
             if (!isStableRollback && !manual && _lastAvailableNotificationTag != release.Tag)
             {
                 _lastAvailableNotificationTag = release.Tag;
@@ -209,22 +229,24 @@ internal sealed class UpdateCoordinator : IDisposable
         }
     }
 
-    internal async Task DownloadAvailableAsync()
+    internal bool IsCurrent(UpdateSnapshot selection) =>
+        CanCheck && ReferenceEquals(selection, _snapshot) && selection.Channel == _settings.UpdateChannel;
+
+    internal async Task DownloadAvailableAsync(UpdateSnapshot selection)
     {
-        if (_disposed || _storeManaged)
+        if (!CanCheck)
             return;
         try { await _operationGate.WaitAsync(_lifetimeToken).ConfigureAwait(false); }
         catch (OperationCanceledException) { return; }
         try
         {
-            AvailableRelease? release = _available;
-            if (release is null)
+            if (!IsCurrent(selection) || selection.Offer is not { } release)
                 return;
             if (!ReleaseVersion.TryParse(_installedVersion, out ReleaseVersion installed) ||
                 !UpdateChannelPolicy.IsEligibleTarget(installed, release.Version,
                     _settings.UpdateChannel))
                 return;
-            await DownloadCoreAsync(release).ConfigureAwait(false);
+            await DownloadCoreAsync(release, selection.Channel).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
@@ -240,7 +262,7 @@ internal sealed class UpdateCoordinator : IDisposable
 
     internal void RemindLater()
     {
-        if (_disposed || _storeManaged ||
+        if (!CanCheck ||
             _snapshot.Status is not (UpdateStatus.Downloaded or UpdateStatus.InstallationFailed))
             return;
         try
@@ -256,9 +278,9 @@ internal sealed class UpdateCoordinator : IDisposable
     /// Serialize the final cache validation with update checks/downloads. The caller
     /// launches the helper and then performs the normal WinForms ExitThread().
     /// </summary>
-    internal async Task<VerifiedInstaller?> PrepareInstallationAsync()
+    internal async Task<VerifiedInstaller?> PrepareInstallationAsync(UpdateSnapshot selection)
     {
-        if (_disposed || _storeManaged || !ApplicationRuntime.CanInstallUpdates)
+        if (_storeManaged || !ApplicationRuntime.CanInstallUpdates || !IsCurrent(selection))
             return null;
         try { await _operationGate.WaitAsync(_lifetimeToken).ConfigureAwait(false); }
         catch (OperationCanceledException) { return null; }
@@ -266,10 +288,45 @@ internal sealed class UpdateCoordinator : IDisposable
         {
             DownloadedUpdate? update = await _store.GetEligibleAsync(_installedVersion,
                 _settings.UpdateChannel, _lifetimeToken).ConfigureAwait(false);
-            return update is null ? null : new VerifiedInstaller(_store.GetInstallerPath(update), update);
+            if (update is null || selection.Cached is not { } expected ||
+                expected.Tag != update.Tag || expected.Sha256 != update.Sha256 || expected.SizeBytes != update.SizeBytes || !IsCurrent(selection))
+                return null;
+
+            byte[]? proof = null;
+            AvailableRelease? trusted = null;
+            try
+            {
+                trusted = await _checker.FindUpdateAsync(_installedVersion, selection.Channel,
+                    _lifetimeToken).ConfigureAwait(false);
+                if (trusted is null || !update.Matches(trusted))
+                {
+                    ReleaseTrust.BlockOffline(_store.GetInstallerPath(update));
+                    throw new InvalidDataException("GitHub release no longer matches.");
+                }
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == null &&
+                ex.HttpRequestError is HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError &&
+                !System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
+            {
+                // No fallback after an HTTP response, TLS failure or missing/invalid proof.
+            }
+            string path = _store.GetInstallerPath(update);
+            try
+            {
+                if (trusted != null)
+                    proof = await _checker.FetchProofAsync(trusted, _lifetimeToken).ConfigureAwait(false);
+                if (!IsCurrent(selection)) return null;
+                return ReleaseTrust.Project.Authorize(path, update, _installedVersion,
+                    selection.Channel, proof, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            }
+            catch (InvalidDataException) when (trusted != null)
+            {
+                ReleaseTrust.BlockOffline(path);
+                throw;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
-            InvalidDataException or OperationCanceledException)
+            InvalidDataException or OperationCanceledException or HttpRequestException or System.Text.Json.JsonException)
         {
             Publish(new UpdateSnapshot(UpdateStatus.Error));
             return null;
@@ -287,27 +344,32 @@ internal sealed class UpdateCoordinator : IDisposable
         new(_store.HasInstallationFailure() ? UpdateStatus.InstallationFailed :
             UpdateStatus.Downloaded, update.Tag, 0,
             ReleaseVersion.TryParse(update.Tag, out ReleaseVersion target) &&
-            IsStableRollback(target, _settings.UpdateChannel));
+            IsStableRollback(target, _settings.UpdateChannel), _settings.UpdateChannel, Cached: update);
 
-    private async Task DownloadCoreAsync(AvailableRelease release)
+    private async Task DownloadCoreAsync(AvailableRelease release, UpdateChannel channel)
     {
-        bool isStableRollback = IsStableRollback(release.Version, _settings.UpdateChannel);
-        Publish(new UpdateSnapshot(UpdateStatus.Downloading, release.Tag, 0, isStableRollback));
-        var progress = new Progress<UpdateDownloadProgress>(p =>
-        {
-            int percent = p.TotalBytes <= 0 ? 0 :
-                (int)Math.Clamp(p.DownloadedBytes * 100L / p.TotalBytes, 0, 100);
-            if (_snapshot.Status == UpdateStatus.Downloading && _snapshot.Version == release.Tag)
-                Publish(new UpdateSnapshot(UpdateStatus.Downloading, release.Tag, percent,
-                    isStableRollback));
-        });
-        DownloadedUpdate downloaded = await _downloader.DownloadAsync(release, progress,
-            _lifetimeToken).ConfigureAwait(false);
-        if (_disposed) return;
-        Publish(new UpdateSnapshot(UpdateStatus.Downloaded, downloaded.Tag, 0,
-            isStableRollback));
+        if (channel != _settings.UpdateChannel) return;
+        bool rollback = IsStableRollback(release.Version, channel);
+        Publish(new UpdateSnapshot(UpdateStatus.Downloading, release.Tag, 0, rollback));
+        byte[] proof = await _checker.FetchProofAsync(release, _lifetimeToken).ConfigureAwait(false);
+        if (_disposed || channel != _settings.UpdateChannel) return;
+        DownloadedUpdate downloaded = await _downloader.DownloadAsync(release, ReleaseTrust.Project,
+            _installedVersion, channel, proof, new DownloadProgress(this, release.Tag), _lifetimeToken).ConfigureAwait(false);
+        if (_disposed || channel != _settings.UpdateChannel) return;
+        Publish(CachedSnapshot(downloaded));
         UpdateNotificationService.Downloaded(downloaded.Tag, _settings.Language);
         ArmReminder();
+    }
+
+    // Report inline so queued callbacks cannot overwrite a finished download.
+    private sealed class DownloadProgress(UpdateCoordinator owner, string tag) : IProgress<UpdateDownloadProgress>
+    {
+        public void Report(UpdateDownloadProgress value)
+        {
+            var current = owner.Snapshot;
+            if (current.Status == UpdateStatus.Downloading && current.Version == tag)
+                owner.Publish(current with { Percent = (int)(value.DownloadedBytes * 100 / value.TotalBytes) });
+        }
     }
 
     private async Task RemindAsync()
@@ -317,7 +379,12 @@ internal sealed class UpdateCoordinator : IDisposable
         {
             DownloadedUpdate? update = await _store.GetEligibleAsync(_installedVersion,
                 _settings.UpdateChannel, _lifetimeToken).ConfigureAwait(false);
-            if (update is not null && _store.ShouldRemindOnSchedule(DateTimeOffset.UtcNow))
+            if (update is null)
+            {
+                RetryReminder();
+                return;
+            }
+            if (update.InstallationDeferred && update.NextReminderAtUtc <= DateTimeOffset.UtcNow)
             {
                 UpdateNotificationService.Reminder(update.Tag, _settings.Language);
                 _store.MarkReminderShown(DateTimeOffset.UtcNow);
@@ -325,20 +392,29 @@ internal sealed class UpdateCoordinator : IDisposable
             ArmReminder();
         }
         catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            RetryReminder();
+        }
+    }
+
+    private void RetryReminder()
+    {
+        if (!_disposed && ++_reminderRetries <= 3)
+            _reminderTimer?.Change(TimeSpan.FromMinutes(5), Timeout.InfiniteTimeSpan);
     }
 
     private void ArmReminder()
     {
         if (_disposed || _storeManaged) return;
+        _reminderRetries = 0;
         DownloadedUpdate? update = _store.Load();
         TimeSpan due = update?.NextReminderAtUtc is DateTimeOffset next
             ? next - DateTimeOffset.UtcNow
             : Timeout.InfiniteTimeSpan;
-        if (due != Timeout.InfiniteTimeSpan)
+        if (update?.NextReminderAtUtc is not null)
         {
-            if (due < TimeSpan.Zero) due = TimeSpan.Zero;
+            if (due < TimeSpan.FromSeconds(1)) due = TimeSpan.FromSeconds(1);
             if (due > MaximumTimerDelay) due = MaximumTimerDelay;
         }
         _reminderTimer?.Change(due, Timeout.InfiniteTimeSpan);

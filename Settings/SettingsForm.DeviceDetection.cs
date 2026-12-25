@@ -30,9 +30,6 @@ public sealed partial class SettingsForm : Form
 
     private void BuildDeviceSelectorCard(RoundedPanel selectorCard)
     {
-        if (_autoDetectButton != null)
-            _deviceAutoDetectToolTip?.SetToolTip(_autoDetectButton, string.Empty);
-
         TableLayoutPanel layout = new()
         {
             Dock = DockStyle.Fill,
@@ -187,7 +184,7 @@ public sealed partial class SettingsForm : Form
             return;
         }
 
-        string selectedDevice = _deviceSelector?.SelectedDeviceName ?? string.Empty;
+        string selectedDevice = _pendingSelectedDevice;
         bool selected = !string.IsNullOrWhiteSpace(selectedDevice);
         bool usingBluetooth = _device is BluetoothFallbackDevice bluetooth && bluetooth.IsUsingBluetooth;
 
@@ -202,7 +199,7 @@ public sealed partial class SettingsForm : Form
                 : "unsupported";
     }
 
-    private async void AutoDetectButton_Click(object? sender, EventArgs e)
+    private void AutoDetectButton_Click(object? sender, EventArgs e)
     {
         if (_deviceAutoDetectionInProgress)
             return;
@@ -273,16 +270,8 @@ public sealed partial class SettingsForm : Form
         {
             while (true)
             {
-                // HID enumeration/handle inspection is synchronous Win32 work.
-                // Keep it off the UI thread so the overlay countdown and Cancel
-                // remain responsive even with many receiver collections present.
-                unsupportedThreeInOneReceiverDetected |=
-                    await Task.Run(HyperXDeviceManager.IsThreeInOneReceiverPresent,
-                        timeout.Token);
-
-                IReadOnlyList<string> detected = await Task.Run(
-                    () => HyperXDeviceManager.ProbeResponsiveDevicesAsync(timeout.Token),
-                    timeout.Token);
+                var detected = await HyperXDeviceManager.ProbeResponsiveDevicesAsync(
+                    timeout.Token, () => unsupportedThreeInOneReceiverDetected = true);
 
                 if (detected.Count > 0)
                 {

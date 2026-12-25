@@ -50,6 +50,10 @@ public sealed class AppSettings
 {
     public const bool DefaultStartWithWindows = true;
 
+    // Pending form edits replace collections and never mutate the shared originals.
+    internal AppSettings CreateDraft() => (AppSettings)MemberwiseClone();
+
+    internal FileRevision? Revision { get; set; }
     internal bool IsNewSettingsProfile { get; set; }
 
     public string SelectedDevice { get; set; } = string.Empty;

@@ -87,6 +87,7 @@ internal static class BluetoothBatteryProbe
                         return percent;
                 }
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 Debug.WriteLine($"Bluetooth container battery read unavailable: {ex.Message}");
@@ -160,13 +161,13 @@ internal static class BluetoothBatteryProbe
 
             GattDeviceServicesResult services = await device.GetGattServicesForUuidAsync(
                 GattServiceUuids.Battery, BluetoothCacheMode.Uncached);
-            token.ThrowIfCancellationRequested();
-            if (services.Status != GattCommunicationStatus.Success)
-                return null;
-
-            foreach (GattDeviceService service in services.Services)
+            try
             {
-                using (service)
+                token.ThrowIfCancellationRequested();
+                if (services.Status != GattCommunicationStatus.Success)
+                    return null;
+
+                foreach (GattDeviceService service in services.Services)
                 {
                     GattCharacteristicsResult characteristics = await service.GetCharacteristicsForUuidAsync(
                         GattCharacteristicUuids.BatteryLevel, BluetoothCacheMode.Uncached);
@@ -179,12 +180,17 @@ internal static class BluetoothBatteryProbe
                         token.ThrowIfCancellationRequested();
                         if (response.Status != GattCommunicationStatus.Success || response.Value.Length != 1)
                             continue;
-                        DataReader reader = DataReader.FromBuffer(response.Value);
+                        using DataReader reader = DataReader.FromBuffer(response.Value);
                         int level = reader.ReadByte();
-                        if (level <= 100)
+                        if (level <= 100 && device.ConnectionStatus == BluetoothConnectionStatus.Connected)
                             return level;
                     }
                 }
+            }
+            finally
+            {
+                foreach (GattDeviceService service in services.Services)
+                    service.Dispose();
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }

@@ -8,6 +8,9 @@ public interface IHyperXDevice : IDisposable
 
     ushort ProductId { get; }
 
+    // Changes when the same wrapper starts representing a different live session.
+    int SessionGeneration => 0;
+
     bool IsConnected { get; }
 
     int Battery { get; }

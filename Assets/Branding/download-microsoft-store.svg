@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="204" height="56" viewBox="0 0 204 56" role="img" aria-labelledby="label">
+  <title id="label">Download from the Microsoft Store</title>
+  <defs>
+    <linearGradient id="charcoal" x2="0" y2="1">
+      <stop stop-color="#30343b"/>
+      <stop offset="1" stop-color="#1d2026"/>
+    </linearGradient>
+    <linearGradient id="bag" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#dfe5ef"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="203" height="55" rx="12" fill="url(#charcoal)" stroke="#484f59"/>
+  <g transform="translate(15 14)">
+    <rect x="7.5" y="1" width="13" height="10" rx="3" fill="none" stroke="#8ac9ff" stroke-width="2"/>
+    <rect y="5" width="28" height="23" rx="4" fill="url(#bag)"/>
+    <path fill="#f25022" d="M7.5 10h6v6h-6z"/>
+    <path fill="#7fba00" d="M14.5 10h6v6h-6z"/>
+    <path fill="#00a4ef" d="M7.5 17h6v6h-6z"/>
+    <path fill="#ffb900" d="M14.5 17h6v6h-6z"/>
+  </g>
+  <g fill="#fff" font-family="Segoe UI, Arial, sans-serif">
+    <text x="53" y="23" font-size="12">Download from the</text>
+    <text x="52.5" y="42" font-size="18" font-weight="700" textLength="136" lengthAdjust="spacingAndGlyphs">Microsoft Store</text>
+  </g>
+</svg>

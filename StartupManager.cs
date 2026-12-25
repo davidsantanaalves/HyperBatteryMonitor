@@ -32,11 +32,14 @@ public sealed class StartupManager
                HasStartupEntry(key, OlderLegacyAppName);
     }
 
-    public void MigrateLegacyRegistration()
+    public void MigrateLegacyRegistration() => MigrateLegacyRegistration(startup: false);
+
+    internal void MigrateLegacyRegistration(bool startup)
     {
         if (ApplicationRuntime.IsTestMode)
             return;
 
+        using var gate = InstallationGate.Enter(ApplicationRuntime.UserDataDirectory, startup);
         using RegistryKey? readKey =
             Registry.CurrentUser.OpenSubKey(RunKey);
 
@@ -49,6 +52,7 @@ public sealed class StartupManager
         if (!wasEnabled)
             return;
 
+        InstallationGate.Verify(ApplicationRuntime.UserDataDirectory, startup);
         Enable();
     }
 

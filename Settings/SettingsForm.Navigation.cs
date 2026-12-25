@@ -293,7 +293,28 @@ public sealed partial class SettingsForm : Form
     {
         _activePageScrollBar?.Dispose();
         _activePageScrollBar = null;
-        _pageHost.Controls.Clear();
+        if (_autoDetectButton != null)
+            _deviceAutoDetectToolTip?.SetToolTip(_autoDetectButton, string.Empty);
+        if (_deviceSelector != null)
+            _deviceSelector.SelectionChanged -= DeviceSelector_SelectionChanged;
+        _activePageLayout?.Dispose();
+        _deviceSelector = null!;
+        _autoDetectButton = null;
+        _batteryCapabilityIcon = _chargingCapabilityIcon = _microphoneCapabilityIcon = null;
+        _wirelessTechnologyValueLabel = _connectionMethodValueLabel = _wirelessRangeValueLabel = null!;
+        _batteryLifeValueLabel = _chargeTimeValueLabel = null!;
+        _languageComboBox = null!;
+        _lightThemeOption = _darkThemeOption = _systemThemeOption = null!;
+        _startupToggle = _notifyOnLowBatteryToggle = _notifyWhenFullyChargedToggle = null!;
+        _blinkOnCriticalBatteryToggle = _showMicrophoneMuteInSystrayToggle = null!;
+        _criticalBatteryPercentInput = null!;
+        _batteryModeCards.Clear();
+        _updatesStatusLabel = _updatesNotesLink = null;
+        _updatesStateIcon = null;
+        _updatesStateBanner = null;
+        _updatesCheckButton = _updatesDownloadButton = _updatesInstallButton = _updatesLaterButton = null;
+        _updatesProgress = null;
+        _updatesButtonsPanel = null;
         _activePageLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,

@@ -202,7 +202,7 @@ public sealed partial class SettingsForm
                         MessageBoxIcon.Warning) != DialogResult.Yes)
                     return;
             }
-            await _updateCoordinator.DownloadAvailableAsync();
+            await _updateCoordinator.DownloadAvailableAsync(update);
         };
         _updatesInstallButton.Click += async (_, _) => await InstallUpdateFromAboutAsync();
         _updatesLaterButton.Click += (_, _) =>
@@ -340,12 +340,15 @@ public sealed partial class SettingsForm
             _installDownloadedUpdateAsync is null ||
             _updateCoordinator is null || _updateCoordinator.IsStoreManaged ||
             _pendingUpdateChannel != _settings.UpdateChannel ||
-            _pendingUpdateDownloadMode != _settings.UpdateDownloadMode ||
-            _updateCoordinator.Snapshot.Status is not (UpdateStatus.Downloaded or UpdateStatus.InstallationFailed))
+            _pendingUpdateDownloadMode != _settings.UpdateDownloadMode)
             return;
 
-        string version = _updateCoordinator.Snapshot.Version ?? string.Empty;
-        string confirmationKey = _updateCoordinator.Snapshot.IsStableRollback
+        var selection = _updateCoordinator.Snapshot;
+        if (selection.Status is not (UpdateStatus.Downloaded or UpdateStatus.InstallationFailed))
+            return;
+
+        string version = selection.Version ?? string.Empty;
+        string confirmationKey = selection.IsStableRollback
             ? "UpdatesStableRollbackInstallConfirm"
             : "UpdatesInstallConfirm";
         if (MessageBox.Show(this, string.Format(L(confirmationKey), version),
@@ -377,7 +380,7 @@ public sealed partial class SettingsForm
         bool started;
         try
         {
-            started = await _installDownloadedUpdateAsync();
+            started = await _installDownloadedUpdateAsync(selection);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
             InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -502,7 +505,7 @@ public sealed partial class SettingsForm
 
         bool busy = snapshot.Status is UpdateStatus.Checking or UpdateStatus.Downloading;
         if (_updatesCheckButton is { IsDisposed: false })
-            _updatesCheckButton.Enabled = !busy && !pendingChanged && !_installLaunchInProgress;
+            _updatesCheckButton.Enabled = _updateCoordinator.CanCheck && !busy && !pendingChanged && !_installLaunchInProgress;
         if (_updatesDownloadButton is { IsDisposed: false })
         {
             _updatesDownloadButton.Visible = snapshot.Status == UpdateStatus.Available;

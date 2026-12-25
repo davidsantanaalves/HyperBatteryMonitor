@@ -41,6 +41,9 @@ internal sealed class GitHubReleaseChecker
         if (channel is not (UpdateChannel.Stable or UpdateChannel.Beta))
             throw new ArgumentOutOfRangeException(nameof(channel));
 
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        cancellationToken = deadline.Token;
         using HttpRequestMessage request = new(HttpMethod.Get, UpdateRepository.ApiUrl);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         request.Headers.UserAgent.ParseAdd("Hyper-Battery-Monitor-Updater/2.4");
@@ -48,10 +51,14 @@ internal sealed class GitHubReleaseChecker
         using HttpResponseMessage response = await _httpClient.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
+        const int maxBytes = 8 * 1024 * 1024;
+        if (response.Content.Headers.ContentLength > maxBytes)
+            throw new InvalidDataException("Release metadata too large.");
+        await response.Content.LoadIntoBufferAsync(maxBytes, cancellationToken).ConfigureAwait(false);
         await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken)
             .ConfigureAwait(false);
         using JsonDocument document = await JsonDocument.ParseAsync(
-            stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+            stream, new JsonDocumentOptions { AllowDuplicateProperties = false }, cancellationToken).ConfigureAwait(false);
         if (document.RootElement.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException("The GitHub Releases API returned an unexpected response.");
 
@@ -72,6 +79,21 @@ internal sealed class GitHubReleaseChecker
             ? best : null;
     }
 
+    internal async Task<byte[]> FetchProofAsync(AvailableRelease release, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        using var request = new HttpRequestMessage(HttpMethod.Get, release.DownloadUrl.AbsoluteUri + ".hbm");
+        request.Headers.UserAgent.ParseAdd("Hyper-Battery-Monitor-Updater/2.4");
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode != System.Net.HttpStatusCode.OK ||
+            response.Content.Headers.ContentLength > ReleaseTrust.MaxBytes)
+            throw new InvalidDataException("Missing or oversized release manifest.");
+        await response.Content.LoadIntoBufferAsync(ReleaseTrust.MaxBytes, deadline.Token).ConfigureAwait(false);
+        return await response.Content.ReadAsByteArrayAsync(deadline.Token).ConfigureAwait(false);
+    }
+
     private static bool TryParseRelease(
         JsonElement item,
         UpdateChannel channel,
@@ -90,7 +112,7 @@ internal sealed class GitHubReleaseChecker
         if (prerelease != version.IsPrerelease ||
             (channel == UpdateChannel.Stable && prerelease) ||
             (prerelease && channel == UpdateChannel.Beta &&
-             !IsBetaVersion(version)))
+             !UpdateChannelPolicy.IsBeta(version)))
             return false;
 
         if (!TryGetString(item, "html_url", out string? releaseUrl) ||
@@ -107,7 +129,8 @@ internal sealed class GitHubReleaseChecker
                 !string.Equals(name, expectedInstaller, StringComparison.Ordinal) ||
                 !TryGetString(asset, "state", out string? state) || state != "uploaded" ||
                 !asset.TryGetProperty("size", out JsonElement sizeElement) ||
-                !sizeElement.TryGetInt64(out long size) || size <= 0 ||
+                sizeElement.ValueKind != JsonValueKind.Number ||
+                !sizeElement.TryGetInt64(out long size) || size <= 0 || size > UpdateDownloader.MaximumInstallerBytes ||
                 !TryGetString(asset, "digest", out string? digest) ||
                 !TryGetSha256(digest, out string? sha256) ||
                 !TryGetString(asset, "browser_download_url", out string? downloadUrl) ||
@@ -115,8 +138,8 @@ internal sealed class GitHubReleaseChecker
                 continue;
 
             // Keep only assets belonging to the same release tag and exact expected installer.
-            if (!installerUrl.AbsolutePath.EndsWith(
-                    "/" + Uri.EscapeDataString(tag) + "/" + Uri.EscapeDataString(name),
+            if (!installerUrl.AbsolutePath.Equals(
+                    UpdateRepository.ReleaseDownloadPath + Uri.EscapeDataString(tag) + "/" + Uri.EscapeDataString(name),
                     StringComparison.Ordinal))
                 continue;
 
@@ -138,10 +161,6 @@ internal sealed class GitHubReleaseChecker
 
     // The Beta channel receives stable versions and explicitly named beta prereleases.
     // Alpha/RC labels require a separate product decision before being offered.
-    private static bool IsBetaVersion(ReleaseVersion version) =>
-        version.Prerelease is "beta" ||
-        (version.Prerelease?.StartsWith("beta.", StringComparison.Ordinal) ?? false);
-
     private static bool TryGetBoolean(JsonElement element, string key, out bool result)
     {
         result = false;
