@@ -52,7 +52,7 @@ The desktop build targets Windows 10 version 1809 or later with x64 support. You
 
 ## Installation
 
-**GitHub Stable 2.5.1 is available ahead of Microsoft Store certification.** Independent verification of the initial trust record is pending until the official Store package becomes available.
+**Version 2.5.1 is available on GitHub and in the Microsoft Store.** On December 25, 2026, the trust record in the installed Store package was checked and matched the Setup published on GitHub.
 
 1. Use the [Microsoft Store](https://apps.microsoft.com/detail/9N4G6WKMM4QJ) for Store installations and updates. For your first GitHub installation or upgrade from an older client, [verify Setup against the official Store package](SECURITY.md#first-github-installation-or-upgrade-to-251) before running it.
 2. **Install for yourself only.** Run Setup from your normal Windows desktop without elevation. If prompted, choose the current user. Even if Setup offers an all-users option, 2.5.1 refuses it. If HBM is installed for all users, keep the existing installation. Do not uninstall, change scope or run Setup as administrator to work around a refusal.
