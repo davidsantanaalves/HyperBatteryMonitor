@@ -14,3 +14,10 @@ Exit HBM from the tray and back up your profile. Open Setup with a normal double
 - **Installed for the current user:** leave **Clean installation** unchecked to keep settings and battery history. Do not use **Run as administrator**.
 
 [Installation and recovery](https://github.com/davidsantanaalves/HyperBatteryMonitor/blob/v2.5.2/SECURITY.md#recovery)
+
+### SHA-256
+
+```text
+FE04B118B42B5D8DCC91B73BE74EA2EEEA8FB2D6DEF4959098F4F77E39363AB1  HyperBatteryMonitor-Setup-v2.5.2.exe
+CC6E1CF79C5172BB4BB9AC37E748AF43062A7EE4F851381DB623737C35D7CF85  HyperBatteryMonitor-Setup-v2.5.2.exe.hbm
+```
