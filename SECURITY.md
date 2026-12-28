@@ -12,22 +12,52 @@ Security maintenance is focused on the latest stable release.
 | Older stable releases | Not actively maintained |
 | Beta and pre-release versions | Testing only; no guaranteed security maintenance |
 
-## First GitHub installation or upgrade to 2.5.1
+## Verify a GitHub Setup
 
-**The official [Microsoft Store listing](https://apps.microsoft.com/detail/9N4G6WKMM4QJ) delivers 2.5.1.0 with its trust record.** On December 25, 2026, the record in the installed Store package was checked. Its version and both key fingerprints matched the expected values, and its Setup SHA-256 matched the installer published on GitHub. Use the steps below to verify your own download independently. The Store edition uses Store updates. You can check the record on another trusted Windows machine or a separate profile with the Store edition installed. Avoid running two editions against the same data.
+New versions are published on GitHub first and in the Microsoft Store afterwards. HBM 2.5.1 and later check the signed manifest before installing an update from within the app, so the steps below are for a first installation, an upgrade from an older client or a manual download.
+
+The [official Store package](https://apps.microsoft.com/detail/9N4G6WKMM4QJ) contains `HBM-Trust.txt`, a record of the public key fingerprints and of the Setup for its own version. The signing key normally stays the same between versions. This lets the record from an earlier Store version verify a newer GitHub Setup before that version reaches the Store. You can read the record on another trusted Windows machine or a separate profile with the Store edition installed. Avoid running two editions against the same data.
 
 1. In Windows PowerShell, locate the installed Store package and read its record. Use the installed package, never a file copied from GitHub or a sideloaded upload bundle.
 
    ```powershell
-   $p = @(Get-AppxPackage -Name DaveSantana.HyperXBatteryMonitor)
-   if ($p.Count -ne 1 -or $p[0].SignatureKind -ne 'Store' -or $p[0].Status -ne 'Ok' -or
-       $p[0].Publisher -ne 'CN=4F48EFAA-3E79-407D-BF62-E7DB9145457C' -or
-       $p[0].Version -ne [version]'2.5.1.0' -or $p[0].Architecture -ne 'X64') { throw 'Store identity unavailable' }
-   Get-Content -LiteralPath (Join-Path $p[0].InstallLocation 'HBM-Trust.txt') -ErrorAction Stop
+   & {
+     $p = @(Get-AppxPackage -Name DaveSantana.HyperXBatteryMonitor)
+     if ($p.Count -ne 1 -or $p[0].SignatureKind -ne 'Store' -or $p[0].Status -ne 'Ok' -or
+         $p[0].Publisher -ne 'CN=4F48EFAA-3E79-407D-BF62-E7DB9145457C' -or
+         $p[0].Version -lt [version]'2.5.1.0' -or $p[0].Architecture -ne 'X64') { throw 'Store identity unavailable' }
+     Get-Content -LiteralPath (Join-Path $p[0].InstallLocation 'HBM-Trust.txt') -ErrorAction Stop
+   }
    ```
 
-2. Check the Stable version and both distinct public key fingerprints. They are SHA-256 over DER SubjectPublicKeyInfo (SPKI). Compare any separately presented signing or recovery key against its corresponding Store fingerprint. To verify the first client, download the **exact** Setup file named in that record. In its download folder run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\HyperBatteryMonitor-Setup-v2.5.1.exe'`. Compare all 64 hex digits to **Setup SHA-256** in the installed Store record before opening the same unmodified file.
-3. Stop if the package, record, identity or any value is unavailable or inconsistent. Never use an old updater, GitHub checksums alone or a key supplied alongside Setup to establish initial trust. Keep Windows security checks enabled.
+2. **If the record names the Setup you downloaded,** run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\<Setup file name>'` in its download folder. Compare all 64 hex digits to **Setup SHA-256** in the record.
+3. **If the record is for an earlier version,** verify the signed manifest instead. Download the Setup and the `.exe.hbm` file with the same name from the same release into one folder. Open Windows PowerShell there. Fill in the first three values: the exact Setup file name, the **Signing SPKI SHA-256** from the Store record and the `HBMSigningSpki` value from [the project file](HyperXBatteryMonitor.csproj). The script rejects the public key unless it matches the Store fingerprint.
+
+   ```powershell
+   & {
+     $setup = '<Setup file name>'
+     $storeSigning = '<Signing SPKI SHA-256 from the Store record>'
+     $publicKey = '<HBMSigningSpki value>'
+     $der = [Convert]::FromBase64String($publicKey)
+     $sha = [Security.Cryptography.SHA256]::Create()
+     $print = [BitConverter]::ToString($sha.ComputeHash($der)) -replace '-'
+     if ($der.Length -ne 91 -or $print -ne $storeSigning) { throw 'Public key does not match the Store record' }
+     $p = New-Object Security.Cryptography.ECParameters
+     $p.Curve = [Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256')
+     $q = New-Object Security.Cryptography.ECPoint
+     $q.X = [byte[]]$der[27..58]; $q.Y = [byte[]]$der[59..90]; $p.Q = $q
+     $key = [Security.Cryptography.ECDsa]::Create($p)
+     $proof = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath "$setup.hbm"))
+     $body = [byte[]]$proof[64..($proof.Length - 1)]
+     if (!$key.VerifyData($body, [byte[]]$proof[0..63], [Security.Cryptography.HashAlgorithmName]::SHA256)) { throw 'Invalid manifest signature' }
+     $m = [Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json
+     if ($m.Name -cne $setup -or $m.Sha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash) { throw 'Setup does not match the signed manifest' }
+     "Verified: $($m.Name) $($m.Sha256)"
+   }
+   ```
+
+   Paste the whole block at once. Continue only if there is no error, the result starts with `Verified:` and it names the version you intended to install.
+4. Open the same unmodified Setup file. Stop if the package, record, signature or any value is unavailable or inconsistent. Never use an old updater, GitHub checksums alone or a key that does not match the Store record to establish initial trust. If the signing key changes, wait for the Store version that records the new key. Keep Windows security checks enabled.
 
 ## Recovery
 
@@ -40,7 +70,7 @@ A late failure can leave files, shortcuts or uninstall registration partially up
 - Use distinct non-exportable, per-user Windows CNG P-256 keys. The maintainer approved custody on one Windows machine under one user. Only the signing key can authorize routine updates. The recovery key is reserved for recovery and revocation. Neither role can be selected by a key-name argument in the release script. Compromise of the Windows account may allow use of both keys. Export restrictions do not prevent signing by a process with access to the account.
 - Set only the confirmed public values in `HBMSigningSpki` and `HBMRecoverySpki` in the application project. The regular verifier accepts only the signing key. Recovery is reserved for a separately authenticated replacement client. Use PowerShell 7.4+ with `Release/Build-Release.ps1 -DotNetRoot <approved-sdk-root> -BuildStorePackage -SigningFingerprint <hex> -RecoveryFingerprint <hex>`. Use an isolated, hash-verified feed. Inspect the compiled public metadata in **both** payloads. Confirm the Store-only `HBM-Trust.txt` exactly matches the independently confirmed fingerprints, version, channel, filename and final Setup digest. Freeze the installer. A change to its bytes invalidates the Store record and signature.
 - Request explicit approval for each exact Setup filename, SHA-256, channel, sequence, expiry and any rollback source. A normal build never signs. From the same frozen release tree run `Release/Build-Release.ps1 -SignExistingSetup -AuthorizeSetupSha256 <approved-hex> -Sequence <increasing-family-number> -Expires <UTC-unix-seconds>` only after approval. Never calculate the approval argument automatically from unreviewed bytes. Omit `-RollbackFrom` unless an exact Beta source tag was approved. The signer locks the input, checks the digest and pinned CNG identity, fixes `OfflineUntil` at zero and refuses to replace a manifest. Verify the resulting `.exe.hbm` with the compiled policy and reject a modified copy. Require fresh online release and proof checks for cached installs. Normal monitoring is independent of connectivity.
-- The Store operator must verify that Partner Center sign-in, MFA, recovery, submission roles, automation credentials and build approval are independent of GitHub publishing access. Reject a shared recovery path or a submission controlled by the GitHub publisher. Independently inspect the actual upload and compare the record to the verified public fingerprints and approved Setup bytes. After separate publication approval, distribute through the Store first. Confirm the installed Store record before offering GitHub Setup. Local MSIX output alone cannot establish that trust. [Microsoft Store package signing](https://learn.microsoft.com/en-us/windows/msix/package/signing-package-overview) does not sign the GitHub executable.
+- The Store operator must verify that Partner Center sign-in, MFA, recovery, submission roles, automation credentials and build approval are independent of GitHub publishing access. Reject a shared recovery path or a submission controlled by the GitHub publisher. Independently inspect the actual upload and compare the record to the verified public fingerprints and approved Setup bytes. After separate publication approval, publish the signed Setup and its manifest on GitHub first, then submit the matching package to the Store. Confirm the installed Store record once that version is available. A release that changes a signing pin is the exception: distribute it through the Store before offering its GitHub Setup. Local MSIX output alone cannot establish that trust. [Microsoft Store package signing](https://learn.microsoft.com/en-us/windows/msix/package/signing-package-overview) does not sign the GitHub executable.
 - For a planned rotation, ship an authenticated bridge trusting the old and new signing pins before switching signers. Then remove the retired pin and raise the sequence floor. For compromise, stop distribution, withdraw affected offers and use the independent Store channel to authenticate a replacement client with a higher floor and the compromised pin removed. Verify recovery authorization against the previously authenticated recovery fingerprint. Old clients do not automatically learn pin revocations. Per-user replay receipts cannot resist restoration of a whole profile. Never authorize recovery through a compromised key alone.
 
 ## Encrypted archival and recovery

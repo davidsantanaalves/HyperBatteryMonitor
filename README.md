@@ -13,7 +13,7 @@
 [![Windows 10 or later](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#requirements)
 
 <!-- The installer name includes the version. Update the URL, accessible text and installation link together for each stable release. -->
-<a href="https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/download/v2.5.1/HyperBatteryMonitor-Setup-v2.5.1.exe" title="Download Hyper Battery Monitor v2.5.1 for Windows (.exe)"><img src="Assets/Branding/download-windows.svg" alt="Download Hyper Battery Monitor v2.5.1 for Windows (.exe)" width="204" height="56"></a> &nbsp; <a href="https://apps.microsoft.com/detail/9N4G6WKMM4QJ"><img src="Assets/Branding/download-microsoft-store.svg" alt="Get Hyper Battery Monitor from the Microsoft Store" width="204" height="56"></a>
+<a href="https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/download/v2.5.2/HyperBatteryMonitor-Setup-v2.5.2.exe" title="Download Hyper Battery Monitor v2.5.2 for Windows (.exe)"><img src="Assets/Branding/download-windows.svg" alt="Download Hyper Battery Monitor v2.5.2 for Windows (.exe)" width="204" height="56"></a> &nbsp; <a href="https://apps.microsoft.com/detail/9N4G6WKMM4QJ"><img src="Assets/Branding/download-microsoft-store.svg" alt="Get Hyper Battery Monitor from the Microsoft Store" width="204" height="56"></a>
 
 [Supported devices](#supported-devices) · [Installation](#installation) · [Screenshots](#screenshots) · [Release notes](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/latest)
 
@@ -52,9 +52,9 @@ The desktop build targets Windows 10 version 1809 or later with x64 support. You
 
 ## Installation
 
-**Version 2.5.1 is available on GitHub and in the Microsoft Store.** On December 25, 2026, the trust record in the installed Store package was checked and matched the Setup published on GitHub.
+**Version 2.5.2 is available on GitHub.** New versions are published on GitHub first and reach the Microsoft Store afterwards.
 
-1. Use the [Microsoft Store](https://apps.microsoft.com/detail/9N4G6WKMM4QJ) for Store installations and updates. For your first GitHub installation or upgrade from an older client, [verify Setup against the official Store package](SECURITY.md#first-github-installation-or-upgrade-to-251) before running it.
+1. Use the [Microsoft Store](https://apps.microsoft.com/detail/9N4G6WKMM4QJ) for Store installations and updates. For your first GitHub installation or upgrade from an older client, [verify Setup with the official Store package](SECURITY.md#verify-a-github-setup) before running it.
 2. **Open Setup with a normal double-click** from your Windows desktop. For a first installation, choose the current user unless you need HBM for every account. Upgrades keep the existing scope. If HBM is installed for all users, use Setup 2.5.2 or later and approve the Windows prompt with the account you are signed in to. Setup 2.5.1 refuses all-users installations. Do not uninstall, change scope or use **Run as administrator** to work around a refusal.
 3. Exit all copies from the tray, including older or portable copies. Back up your profile before upgrading. Leave **Clean Installation** unchecked to keep settings and battery history. Selecting it requests deletion of those data. Diagnostic capture still requires consent.
 4. After successful Setup, open HBM and check the tray icon and your startup preference. If Setup stops or the result is uncertain, follow the [recovery instructions](SECURITY.md#recovery) before launching HBM.
@@ -206,9 +206,11 @@ When your headset reports charging, HBM updates the battery icon in the Settings
 
 In Settings, choose a critical battery percentage and decide whether to display a notification, blink the tray icon or both. You can also enable a separate alert for a full charge on supported headsets.
 
-## What's New in Version 2.5.1
+## What's New in Version 2.5.2
 
-Version 2.5.1 adds signed GitHub update manifests and strengthens protection for settings and battery history during upgrades. Settings and tray updates do less repeated work. Compatible devices can use Listen-only monitoring without scheduled polling while events are healthy.
+Setup can update installations made for all users again, which 2.5.1 refused. Opening HBM while it is already running now shows its Settings window instead of starting a second copy. See the [v2.5.2 release notes](Release/ReleaseNotes-v2.5.2.md).
+
+Version 2.5.1 added signed GitHub update manifests and strengthened protection for settings and battery history during upgrades. Settings and tray updates do less repeated work. Compatible devices can use Listen-only monitoring without scheduled polling while events are healthy.
 
 See the [v2.5.1 release notes](Release/ReleaseNotes-v2.5.1.md) for details and hardware limitations.
 
@@ -239,7 +241,7 @@ Some hardware/firmware combinations and Bluetooth/TIO scenarios still need field
 
 ## Project Status
 
-HBM is under active development. [Version 2.5.1](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/tag/v2.5.1) is a stable release. See [all releases](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases) for updates and beta builds.
+HBM is under active development. [Version 2.5.2](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases/tag/v2.5.2) is a stable release. See [all releases](https://github.com/davidsantanaalves/HyperBatteryMonitor/releases) for updates and beta builds.
 
 ## Technology
 
