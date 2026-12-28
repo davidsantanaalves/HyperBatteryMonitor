@@ -31,6 +31,9 @@ internal static class Program
         bool migrate = HasArgument(args, MigrateUserDataArgument);
         if (reset && migrate) return 2;
         bool maintenance = reset || migrate;
+        SingleInstance? started = null;
+        if (!maintenance && !SingleInstance.TryStart(ApplicationRuntime.ActivationName, out started)) return 0;
+        using var instance = started;
         bool starting = false;
         while (true)
         {
@@ -42,7 +45,7 @@ internal static class Program
                 SettingsManager settingsManager = new();
                 if (maintenance) return RunUserDataMaintenance(settingsManager, reset);
                 starting = true;
-                return StartApplication(settingsManager, gate);
+                return StartApplication(settingsManager, gate, instance);
             }
             catch (InstallationGate.Blocked ex)
             {
@@ -63,7 +66,8 @@ internal static class Program
     private static void CheckStartup() =>
         InstallationGate.VerifyMonitoring(ApplicationRuntime.UserDataDirectory);
 
-    private static int StartApplication(SettingsManager settingsManager, InstallationGate gate)
+    private static int StartApplication(SettingsManager settingsManager, InstallationGate gate,
+        SingleInstance? instance)
     {
         using var peer = InstallationGate.RegisterStartup();
 
@@ -154,7 +158,8 @@ internal static class Program
             CheckStartup();
             if (!InstallationGate.MonitorOnly) UpdateNotificationService.RegisterActivation();
             using var context = new HyperXBatteryMonitorApplicationContext(settingsManager, preferences, history);
-            gate.Release(); // Normal monitoring remains multi-instance.
+            if (instance != null) context.ListenForLaunches(instance);
+            gate.Release(); // Other Windows sessions can still start their own instance.
             Application.Run(context);
         }
         finally

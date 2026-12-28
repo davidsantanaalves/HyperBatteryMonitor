@@ -106,6 +106,39 @@ internal sealed partial class UserDataContracts
             if (!ok) failures++;
         }
 
+        Test("second launch exits and activates the running instance", () =>
+        {
+            var single = Gate.Assembly.GetType("HyperXBatteryTray.SingleInstance", true)!;
+            var tryStart = single.GetMethod("TryStart", Private)!;
+            (bool Run, IDisposable? Instance) Start(string name)
+            {
+                object?[] args = [name, null];
+                return ((bool)tryStart.Invoke(null, args)!, (IDisposable?)args[1]);
+            }
+            string name = (string)Gate.Assembly.GetType("HyperXBatteryTray.ApplicationRuntime", true)!
+                .GetProperty("ActivationName", Private)!.GetValue(null)!;
+            var first = Start(name);
+            if (!first.Run || first.Instance == null) throw new InvalidOperationException("Exit HBM before this test.");
+            using var shown = new AutoResetEvent(false);
+            using (first.Instance)
+            {
+                // Real entry point: a launch before the first instance is ready must not be lost.
+                int exit = -1;
+                var launch = new Thread(() => exit = (int)Gate.Assembly.EntryPoint!.Invoke(null, [Array.Empty<string>()])!)
+                    { IsBackground = true };
+                launch.SetApartmentState(ApartmentState.STA);
+                launch.Start();
+                if (!launch.Join(10000) || exit != 0) return false;
+                single.GetMethod("Listen", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(first.Instance, [(Action)(() => shown.Set())]);
+                if (!shown.WaitOne(5000)) return false;
+                var repeated = Start(name);
+                if (repeated.Run || repeated.Instance != null || !shown.WaitOne(5000)) return false;
+            }
+            // After the first instance leaves, the next launch starts normally.
+            var next = Start(name);
+            using (next.Instance) return next.Run && next.Instance != null && !shown.WaitOne(200);
+        });
         Test("maintenance requires the same unelevated interactive desktop", () =>
         {
             bool Matches(string id, int session, int elevated) =>
