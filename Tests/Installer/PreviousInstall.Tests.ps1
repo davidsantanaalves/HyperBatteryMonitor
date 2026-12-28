@@ -37,7 +37,7 @@ Assert-InstallerContract 'Visible guidance, voluntary exit and uninstall mutex c
     $code.Contains('Exit Hyper Battery Monitor from the system tray'))
 
 Assert-InstallerContract 'Only verified new package under original non-elevated token, bounded exit' (
-    $flat -match 'function ExecuteMaintenanceArgument.*?Result := False; if VerifyContext <> '''' then Exit;' -and
+    $flat -match 'function ExecuteMaintenanceArgument.*?Result := False; if IsAdminInstallMode or \(VerifyContext <> ''''\) then Exit; .*?PinInstalledPackage;' -and
     $flat.Contains("Path := ExpandConstant('{app}\{#MyAppExeName}'); PinnedHost := PinPackageFile(Path, '{#GetSHA256OfFile(") -and
     $flat.Contains("PinnedLibrary := PinPackageFile(ChangeFileExt(Path, '.dll'), '{#GetSHA256OfFile(") -and
     $flat.Contains('if not StartMaintenance(Path, Command, 0, 0, 0, $08000000, 0, ExpandConstant(') -and
@@ -46,8 +46,8 @@ Assert-InstallerContract 'Reset remains opt-in and migration is the default' (
     $source.Contains('#define CleanInstallTaskName "cleaninstall"') -and
     $source.Contains('#define ResetUserDataArgument "--reset-user-data"') -and
     $source.Contains('#define MigrateUserDataArgument "--migrate-user-data"') -and
-    $source -match '(?m)^Name: "\{#CleanInstallTaskName\}".*Flags: unchecked checkedonce\s*$' -and
-    $flat.Contains("if CurStep <> ssPostInstall then Exit; try if not ContinueTransition then Exit; try if WizardIsTaskSelected('{#CleanInstallTaskName}') then Completed := ExecuteMaintenanceArgument('{#ResetUserDataArgument}') else Completed := ExecuteMaintenanceArgument('{#MigrateUserDataArgument}');"))
+    $source -match '(?m)^Name: "\{#CleanInstallTaskName\}".*Flags: unchecked checkedonce; Check: not IsAdminInstallMode\s*$' -and
+    $flat.Contains("if CurStep <> ssPostInstall then Exit; try if not ContinueTransition then Exit; try if IsAdminInstallMode then Completed := CompleteAllUsers else if WizardIsTaskSelected('{#CleanInstallTaskName}') then Completed := ExecuteMaintenanceArgument('{#ResetUserDataArgument}') else Completed := ExecuteMaintenanceArgument('{#MigrateUserDataArgument}');"))
 foreach ($arg in 'ResetUserDataArgument', 'MigrateUserDataArgument') {
     Assert-InstallerContract "Propagate $arg failure even if Inno handles post-install exceptions" (
         $flat.Contains("Completed := ExecuteMaintenanceArgument('{#$arg}')") -and
@@ -74,8 +74,12 @@ Assert-InstallerContract 'Opaque failures, stable handles and complete snapshot 
     $flat.Contains('H := ProcessHandle($101000, 0, E.PID); if H = 0 then Exit;') -and
     $flat -match 'Created > SnapshotTime.*?Owner\(H, Peer, Session\).*?FinalName.*?VersionField.*?SameSid')
 Assert-InstallerContract 'All postinstall launches depend on completed maintenance' (
-    [regex]::Matches($source, '(?m)^Filename: .*postinstall .*; Check: CanLaunch\s*$').Count -eq 2 -and
-    $source -notmatch '(?m)^Filename: (?!.*; Check: CanLaunch\s*$)')
+    [regex]::Matches($source, '(?m)^Filename: .*postinstall .*; Check: CanOfferLaunch\s*$').Count -eq 2 -and
+    $source -notmatch '(?m)^Filename: (?!.*; Check: CanOfferLaunch\s*$)' -and
+    $flat.Contains('function CanOfferLaunch: Boolean; begin Result := not IsAdminInstallMode and CanLaunch; end;'))
+Assert-InstallerContract 'All-users Setup never starts HBM or touches profile data' (
+    $flat.Contains("function CompleteAllUsers: Boolean; begin Result := False; if not IsAdminInstallMode or (VerifyContext <> '') then Exit; PinInstalledPackage; Result := ContinueTransition; end;") -and
+    [regex]::Matches($flat, 'StartMaintenance\(').Count -eq 2 -and [regex]::Matches($flat, 'ExecuteMaintenanceArgument\(').Count -eq 3)
 Assert-InstallerContract 'Original shell stays alive through post-maintenance verification and launch' (
     $context.Contains('(PID <> OriginalPID) or (WaitHandle(OriginalShell, 0) <> 258)') -and
     $flat.Contains("if Result then Result := (VerifyContext = '') and ContinueTransition;") -and
@@ -99,7 +103,7 @@ Assert-InstallerContract 'Default lowest, user choice and previous scope take pr
     $source -match '(?m)^PrivilegesRequired=lowest\s*$' -and
     $source -match '(?m)^PrivilegesRequiredOverridesAllowed=dialog\s*$' -and
     $source -match '(?m)^UsePreviousPrivileges=yes\s*$' -and $source -match '(?m)^DirExistsWarning=no\s*$' -and
-    $source -match '(?m)^Filename: "https://buymeacoffee.com/davesantana".* skipifsilent unchecked; Check: CanLaunch\s*$')
+    $source -match '(?m)^Filename: "https://buymeacoffee.com/davesantana".* skipifsilent unchecked; Check: CanOfferLaunch\s*$')
 
 # Evaluate just the production scope predicate, never arbitrary script or native functions.
 $scope = [regex]::Match($flat, 'function MatchingScope\([^;]+;[^)]+\): Boolean; begin Result := ([^;]+); end;').Groups[1].Value
@@ -129,8 +133,8 @@ Assert-InstallerContract 'Current user must have an actual token, interactive se
 Assert-InstallerContract 'Alternate SID, session or unavailable desktop never establishes the original user' (
     $context.Contains('WindowProcess(DesktopShell, PID) = 0) then Exit;') -and
     $context.Contains('if not Owner(Shell, Desktop, ShellSession) or (Session <> ShellSession) or not SameSid(User.Sid, Desktop.Sid) or (WaitHandle(Shell, 0) <> 258) then Exit;'))
-Assert-InstallerContract 'No elevated HKCU inference or inherited elevated maintenance when original token unavailable' (
-    $context -match 'if \(Elevated <> 0\).*?pre-elevation token.*?Exit; end;.*?UserKey := Registration' -and
+Assert-InstallerContract 'Token elevation must match the selected scope before any registration probe' (
+    $context -match 'if IsAdminInstallMode then begin if \(Elevated = 0\) or not IsAdmin then begin Result := ''[^'']+''; Exit; end; end else if \(Elevated <> 0\) or IsAdmin then begin Result := ''[^'']+''; Exit; end;.*?UserKey := Registration' -and
     $context.Contains('if IsAdminInstallMode <> IsAdmin then Exit;') -and
     $flat -notmatch 'ExecAsOriginalUser\(|ShellExecAsOriginalUser\(')
 Assert-InstallerContract 'Early silent refusal retains failure, no controlled mutation before authorization' (
