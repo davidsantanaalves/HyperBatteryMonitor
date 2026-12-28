@@ -79,11 +79,11 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserMo
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
-Name: "{#CleanInstallTaskName}"; Description: "{#CleanInstallTaskDescription}"; GroupDescription: "{#CleanInstallTaskGroup}"; Flags: unchecked checkedonce
+Name: "{#CleanInstallTaskName}"; Description: "{#CleanInstallTaskDescription}"; GroupDescription: "{#CleanInstallTaskGroup}"; Flags: unchecked checkedonce; Check: not IsAdminInstallMode
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent; Check: CanLaunch
-Filename: "https://buymeacoffee.com/davesantana"; Description: "Support the developer (Buy Me a Coffee)"; Flags: postinstall shellexec skipifsilent unchecked; Check: CanLaunch
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent; Check: CanOfferLaunch
+Filename: "https://buymeacoffee.com/davesantana"; Description: "Support the developer (Buy Me a Coffee)"; Flags: postinstall shellexec skipifsilent unchecked; Check: CanOfferLaunch
 
 [Code]
 const
@@ -384,12 +384,22 @@ begin
   if not Token($FFFFFFFF, 8, T) then Exit;
   try
     if not TokenSession(T, 20, Elevated, 4, Count) or (Count <> 4) then Exit;
-    if (Elevated <> 0) or IsAdmin then
+    { The token must match the selected scope. An all-users Setup never starts HBM or touches profile data. }
+    if IsAdminInstallMode then
     begin
-      { ExecAsOriginalUser supplies neither a verified original token nor a bounded child handle. }
-      Result := 'Setup cannot verify the pre-elevation token for maintenance. Keep your existing scope. Contact support for all-users installation.';
+      if (Elevated = 0) or not IsAdmin then
+      begin
+        Result := 'Installing for all users requires administrator approval. Start Setup again and approve the Windows prompt.';
+        Exit;
+      end;
+    end
+    else if (Elevated <> 0) or IsAdmin then
+    begin
+      Result := 'Setup is running as administrator, but the current-user installation must run without elevation. Close Setup and open it with a normal double-click.';
       Exit;
     end;
+    if IsAdminInstallMode then
+      Result := 'Cannot verify the signed-in desktop account. To install for all users, approve the Windows prompt with the same account that is signed in to Windows.';
     if not TokenUser(T, 1, User, 76, Count) or not TokenSession(T, 12, Session, 4, Count) or
        (Session = 0) or (WindowProcess(DesktopShell, PID) = 0) then Exit;
     Shell := ProcessHandle($101000, 0, PID);
@@ -536,6 +546,24 @@ begin
   end;
 end;
 
+procedure PinInstalledPackage;
+var
+  Path: String;
+begin
+  Path := ExpandConstant('{app}\{#MyAppExeName}');
+  PinnedHost := PinPackageFile(Path, '{#GetSHA256OfFile(MyPublishDir + "\" + MyAppExeName)}');
+  PinnedLibrary := PinPackageFile(ChangeFileExt(Path, '.dll'), '{#GetSHA256OfFile(MyPublishDir + "\Hyper Battery Monitor.dll")}');
+end;
+
+{ HBM migrates each profile at its first normal start. Never run it from the elevated Setup. }
+function CompleteAllUsers: Boolean;
+begin
+  Result := False;
+  if not IsAdminInstallMode or (VerifyContext <> '') then Exit;
+  PinInstalledPackage;
+  Result := ContinueTransition;
+end;
+
 function ExecuteMaintenanceArgument(const Argument: String): Boolean;
 var
   Path, Command: String;
@@ -544,10 +572,9 @@ var
   Child: TChild;
 begin
   Result := False;
-  if VerifyContext <> '' then Exit;
+  if IsAdminInstallMode or (VerifyContext <> '') then Exit;
   Path := ExpandConstant('{app}\{#MyAppExeName}');
-  PinnedHost := PinPackageFile(Path, '{#GetSHA256OfFile(MyPublishDir + "\" + MyAppExeName)}');
-  PinnedLibrary := PinPackageFile(ChangeFileExt(Path, '.dll'), '{#GetSHA256OfFile(MyPublishDir + "\Hyper Battery Monitor.dll")}');
+  PinInstalledPackage;
   if not ContinueTransition then Exit;
   Command := '"' + Path + '" ' + Argument;
   SI.Size := 68;
@@ -588,6 +615,12 @@ begin
   if Refused then Log(Partial);
 end;
 
+{ Setup cannot prove that an elevated session would launch HBM without elevation. }
+function CanOfferLaunch: Boolean;
+begin
+  Result := not IsAdminInstallMode and CanLaunch;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
@@ -617,7 +650,9 @@ begin
   try
     if not ContinueTransition then Exit;
     try
-      if WizardIsTaskSelected('{#CleanInstallTaskName}') then
+      if IsAdminInstallMode then
+        Completed := CompleteAllUsers
+      else if WizardIsTaskSelected('{#CleanInstallTaskName}') then
         Completed := ExecuteMaintenanceArgument('{#ResetUserDataArgument}')
       else
         Completed := ExecuteMaintenanceArgument('{#MigrateUserDataArgument}');
@@ -642,7 +677,9 @@ end;
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpFinished) and not Completed then
-    WizardForm.FinishedLabel.Caption := Partial;
+    WizardForm.FinishedLabel.Caption := Partial
+  else if (CurPageID = wpFinished) and IsAdminInstallMode then
+    WizardForm.FinishedLabel.Caption := 'Hyper Battery Monitor is installed for all users. Open it from the Start menu. Your settings and battery history were not changed by Setup.';
 end;
 
 procedure DeinitializeSetup;
