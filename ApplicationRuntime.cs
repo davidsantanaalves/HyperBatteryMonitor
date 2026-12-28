@@ -62,5 +62,8 @@ internal static class ApplicationRuntime
         ? "HyperBatteryMonitor_Test_8D7E0A6C9D5B4F0B9C3E5F5E9C2A1B71"
         : "HyperBatteryMonitor_8D7E0A6C9D5B4F0B9C3E5F5E9C2A1B71";
 
+    // Without a prefix, Windows keeps the name inside the current session.
+    internal static string ActivationName => MutexName + "_Activate";
+
     internal static string TestIndicator => IsTestMode ? "[TEST MODE] " : string.Empty;
 }

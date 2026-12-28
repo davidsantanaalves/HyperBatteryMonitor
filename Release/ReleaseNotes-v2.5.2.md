@@ -4,6 +4,7 @@
 
 - **Updating all-users installations.** Setup 2.5.1 stopped with "Setup cannot verify the pre-elevation token for maintenance" when HBM was installed for all users. This affected installations that started with version 2.4.1 or earlier and kept that scope in 2.5.0. Setup 2.5.2 can update them.
 - **Clearer Setup messages.** If a current-user installation is started as administrator, Setup now explains how to open it.
+- **One HBM at a time.** Opening HBM while it is already running now shows its Settings window instead of starting a second copy. This also applies when the Setup and Microsoft Store editions are both installed.
 
 ### Upgrading
 
@@ -12,4 +13,4 @@ Exit HBM from the tray and back up your profile. Open Setup with a normal double
 - **Installed for all users:** approve the Windows prompt with the account you are signed in to. A different administrator account may be refused. When Setup finishes, open HBM from the Start menu. **Clean installation** is not available in this mode.
 - **Installed for the current user:** leave **Clean installation** unchecked to keep settings and battery history. Do not use **Run as administrator**.
 
-If you are on 2.5.1, no other changes are included in this release. [Installation and recovery](https://github.com/davidsantanaalves/HyperBatteryMonitor/blob/v2.5.2/SECURITY.md#recovery)
+[Installation and recovery](https://github.com/davidsantanaalves/HyperBatteryMonitor/blob/v2.5.2/SECURITY.md#recovery)

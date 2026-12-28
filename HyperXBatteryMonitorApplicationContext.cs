@@ -45,6 +45,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
     private bool _trayDark;
     private SettingsForm? _settingsForm;
     private TrayContextMenuForm? _trayMenu;
+    private SingleInstance? _instance;
     private bool _blinkState;
     private bool _isCharging;
     private bool _isMicrophoneMuted;
@@ -382,6 +383,23 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
                 callback => _toastActivationDispatcher.BeginInvoke(callback), NotifyOnUiThread);
         }
         catch (InvalidOperationException) { /* Application is shutting down. */ }
+    }
+
+    // Opening HBM again shows Settings in the instance that is already running.
+    internal void ListenForLaunches(SingleInstance instance)
+    {
+        _instance = instance;
+        instance.Listen(() =>
+        {
+            try
+            {
+                _toastActivationDispatcher.BeginInvoke((MethodInvoker)(() =>
+                {
+                    if (!_toastActivationDispatcher.IsDisposed) ShowSettings(null, EventArgs.Empty);
+                }));
+            }
+            catch (InvalidOperationException) { /* Application is shutting down. */ }
+        });
     }
 
     private void OnUpdateToastActivated()
@@ -1420,6 +1438,7 @@ public sealed class HyperXBatteryMonitorApplicationContext : ApplicationContext
 
     protected override void ExitThreadCore()
     {
+        _instance?.Dispose(); // A launch from now on must start a new process, not signal this one.
         BetaDiagnostics.DetailedCaptureTransitioned -= OnDetailedCaptureTransitioned;
         Application.Idle -= CheckCaptureOnStartup;
         Application.Idle -= Application_Idle;
