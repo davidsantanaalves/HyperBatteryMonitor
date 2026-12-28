@@ -33,7 +33,7 @@ Security maintenance is focused on the latest stable release.
 
 Exit all HBM copies before copying the entire `%LOCALAPPDATA%\Hyper Battery Monitor` directory to a private local backup. Preserve older profiles and backups separately. Do not share logs or profile contents publicly. If registration is mixed, access is blocked or legacy diagnostic state is ambiguous, keep the original files and contact support. Monitoring may be available in read-only mode. Do not delete consent files, restore an old capture grant, force migration or extend a capture deadline.
 
-A late failure can leave files, shortcuts or uninstall registration partially updated. Cancellation does not guarantee a complete rollback. A marker alone cannot confirm success. If the outcome is uncertain, keep HBM closed. Preserve the backup and Setup log. Retry only a verified, same-scope current-user installer after resolving the cause, with **Clean Installation** off. If scope or data integrity is uncertain, stop and report the problem privately. Do not force relaunch, downgrade or remove the existing installation.
+A late failure can leave files, shortcuts or uninstall registration partially updated. Cancellation does not guarantee a complete rollback. A marker alone cannot confirm success. If the outcome is uncertain, keep HBM closed. Preserve the backup and Setup log. Retry only a verified, same-scope installer after resolving the cause, with **Clean Installation** off. If scope or data integrity is uncertain, stop and report the problem privately. Do not force relaunch, downgrade or remove the existing installation.
 
 ## Release trust procedure for maintainers
 
